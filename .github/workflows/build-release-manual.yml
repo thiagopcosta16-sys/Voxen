@@ -1,0 +1,60 @@
+name: Preparar instalador assinado do VOXEN
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Instalar dependências do app
+        run: npm ci
+
+      - name: Preparar configuração assinada do atualizador
+        shell: pwsh
+        env:
+          VOXEN_DOWNLOADS_OWNER: thiagopcosta16-sys
+          VOXEN_DOWNLOADS_REPO: Voxen-Downloads
+        run: |
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json -AsHashtable
+          $publicKey = (Get-Content src-tauri/updater-pubkey.txt -Raw).Trim()
+          $config.bundle.createUpdaterArtifacts = $true
+          $config.plugins = @{
+            updater = @{
+              pubkey = $publicKey
+              endpoints = @("https://github.com/$env:VOXEN_DOWNLOADS_OWNER/$env:VOXEN_DOWNLOADS_REPO/releases/latest/download/latest.json")
+              windows = @{ installMode = 'passive' }
+            }
+          }
+          $config | ConvertTo-Json -Depth 100 | Set-Content src-tauri/tauri.release.conf.json -Encoding utf8
+
+      - name: Compilar instalador e assinatura
+        id: build
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        with:
+          tagName: build-v__VERSION__
+          releaseName: 'Build privado VOXEN __VERSION__'
+          releaseBody: 'Artefatos temporários assinados para preparar a publicação pública.'
+          releaseDraft: true
+          prerelease: true
+          uploadUpdaterJson: true
+          uploadWorkflowArtifacts: true
+          args: --config src-tauri/tauri.release.conf.json
