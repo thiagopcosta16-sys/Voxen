@@ -30,7 +30,7 @@ Para gerar o instalador Windows:
 
 O VOXEN agora tem a base do atualizador automático no Windows. Versões publicadas podem verificar atualizações assinadas ao abrir, instalar e reiniciar o app. A publicação ainda depende de um repositório de releases, da chave pública configurada no Tauri e da chave privada guardada fora do código.
 
-O projeto ainda não tem um repositório remoto configurado. Por isso, o instalador local pode ser gerado, mas ainda não existe um link público de download nem um canal de atualização para os outros PCs. Veja [DISTRIBUICAO.md](DISTRIBUICAO.md) para os passos que faltam.
+O código está no repositório privado [thiagopcosta16-sys/Voxen](https://github.com/thiagopcosta16-sys/Voxen). Somente você e colaboradores convidados podem ver o código e baixar as Releases. Veja [DISTRIBUICAO.md](DISTRIBUICAO.md) para publicar versões.
 
 Mesmo depois da distribuição do instalador, conversas e chamadas entre PCs não estarão prontas: o servidor de contas e sinalização atual só funciona localmente. A hospedagem desse serviço é uma etapa separada.
 

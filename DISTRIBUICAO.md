@@ -8,12 +8,12 @@
 
 ## O que falta para outras pessoas baixarem
 
-1. Criar um repositório remoto público do VOXEN no GitHub e enviar este projeto para ele.
+1. O repositório privado [thiagopcosta16-sys/Voxen](https://github.com/thiagopcosta16-sys/Voxen) já foi criado e o código enviado.
 2. Cadastrar o conteúdo da chave privada `C:\Users\Micro\.tauri\voxen-updater.key` como segredo do repositório chamado `TAURI_SIGNING_PRIVATE_KEY`. A senha da chave está vazia. Não enviar o arquivo privado ao Git nem compartilhá-lo.
 3. Publicar uma versão: atualizar a versão em `package.json`, `src-tauri/tauri.conf.json` e `src-tauri/Cargo.toml`; criar e enviar uma tag `vX.Y.Z`. O fluxo `.github/workflows/release.yml` compila o instalador, assina o pacote e publica a Release com `latest.json`.
-4. Compartilhar o instalador `.exe` da Release. Quem instalá-lo passa a receber versões assinadas automaticamente ao abrir o VOXEN.
+4. Para baixar uma Release privada, cada amigo precisa de conta GitHub e ser adicionado como colaborador do repositório. Compartilhe então o link da Release. Quem instalar o app recebe versões assinadas automaticamente ao abrir o VOXEN.
 
-O repositório deste espaço ainda não tem um remoto Git configurado e não há conta GitHub conectada. A chave privada já foi criada e está fora do projeto; para publicar de verdade, ainda é necessário ter uma conta/repositório GitHub e salvar a chave como segredo desse repositório.
+A chave privada do atualizador foi criada fora do projeto e ainda precisa ser salva como segredo do repositório para o fluxo de publicação assinar as versões.
 
 ## Limite atual para uso entre PCs
 
