@@ -28,6 +28,9 @@ jobs:
 
       - name: Preparar configuração assinada do atualizador
         shell: pwsh
+        env:
+          VOXEN_DOWNLOADS_OWNER: thiagopcosta16-sys
+          VOXEN_DOWNLOADS_REPO: Voxen-Downloads
         run: |
           $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json -AsHashtable
           $publicKey = (Get-Content src-tauri/updater-pubkey.txt -Raw).Trim()
@@ -35,7 +38,7 @@ jobs:
           $config.plugins = @{
             updater = @{
               pubkey = $publicKey
-              endpoints = @("https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json")
+              endpoints = @("https://github.com/$env:VOXEN_DOWNLOADS_OWNER/$env:VOXEN_DOWNLOADS_REPO/releases/latest/download/latest.json")
               windows = @{ installMode = 'passive' }
             }
           }
@@ -44,10 +47,13 @@ jobs:
       - name: Compilar e publicar instalador e atualização
         uses: tauri-apps/tauri-action@v1
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.VOXEN_DOWNLOADS_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
         with:
+          owner: thiagopcosta16-sys
+          repo: Voxen-Downloads
+          releaseCommitish: main
           tagName: ${{ github.ref_name }}
           releaseName: 'VOXEN ${{ github.ref_name }}'
           releaseBody: 'Instalador do VOXEN para Windows. Versões instaladas verificam atualizações assinadas ao iniciar.'

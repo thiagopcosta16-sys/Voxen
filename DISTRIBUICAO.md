@@ -6,14 +6,21 @@
 - Nas versões de produção, o app verifica atualizações ao iniciar. Se houver uma versão nova válida, baixa o pacote assinado, instala e reinicia.
 - Em desenvolvimento (`tauri dev`), a verificação fica desligada.
 
-## O que falta para outras pessoas baixarem
+## Download sem conta GitHub
 
-1. O repositório privado [thiagopcosta16-sys/Voxen](https://github.com/thiagopcosta16-sys/Voxen) já foi criado e o código enviado.
-2. Cadastrar o conteúdo da chave privada `C:\Users\Micro\.tauri\voxen-updater.key` como segredo do repositório chamado `TAURI_SIGNING_PRIVATE_KEY`. A senha da chave está vazia. Não enviar o arquivo privado ao Git nem compartilhá-lo.
-3. Publicar uma versão: atualizar a versão em `package.json`, `src-tauri/tauri.conf.json` e `src-tauri/Cargo.toml`; criar e enviar uma tag `vX.Y.Z`. O fluxo `.github/workflows/release.yml` compila o instalador, assina o pacote e publica a Release com `latest.json`.
-4. Para baixar uma Release privada, cada amigo precisa de conta GitHub e ser adicionado como colaborador do repositório. Compartilhe então o link da Release. Quem instalar o app recebe versões assinadas automaticamente ao abrir o VOXEN.
+- O código-fonte fica no repositório privado [thiagopcosta16-sys/Voxen](https://github.com/thiagopcosta16-sys/Voxen).
+- Os instaladores e manifests assinados ficam no repositório público separado [thiagopcosta16-sys/Voxen-Downloads](https://github.com/thiagopcosta16-sys/Voxen-Downloads). Ele não recebe o código-fonte.
+- Link de download da versão mais recente: <https://github.com/thiagopcosta16-sys/Voxen-Downloads/releases/latest>.
+- Não é necessário ter GitHub para baixar pelo link. O link é público: qualquer pessoa que o receber pode baixar ou repassá-lo; não há controle de identidade de quem acessa.
+- O app instalado consulta o manifesto desse repositório e instala atualizações assinadas ao iniciar.
 
-A chave privada do atualizador foi criada fora do projeto e ainda precisa ser salva como segredo do repositório para o fluxo de publicação assinar as versões.
+## Configuração única que falta
+
+1. A chave do atualizador já foi salva no repositório privado como `TAURI_SIGNING_PRIVATE_KEY`. Ela assina as atualizações; não enviar essa chave ao Git nem aos amigos.
+2. Criar um token de acesso pessoal de granularidade fina no GitHub, limitado ao repositório `Voxen-Downloads`, com `Contents: Read and write`. Salvar o token no repositório privado `Voxen` como segredo `VOXEN_DOWNLOADS_TOKEN`. Ele permite ao fluxo do repositório privado publicar somente instaladores e manifests no repositório público de downloads.
+3. Para publicar, atualizar a versão em `package.json`, `src-tauri/tauri.conf.json` e `src-tauri/Cargo.toml`, criar e enviar uma tag `vX.Y.Z`. `.github/workflows/release.yml` fará o build e publicará a Release.
+
+O link acima só terá um instalador depois da primeira publicação bem-sucedida.
 
 ## Limite atual para uso entre PCs
 
