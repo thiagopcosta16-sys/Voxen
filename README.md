@@ -30,7 +30,7 @@ Para gerar o instalador Windows:
 
 O VOXEN tem atualização automática assinada no Windows. O código permanece privado no repositório [thiagopcosta16-sys/Voxen](https://github.com/thiagopcosta16-sys/Voxen); apenas instaladores e manifests de atualização são publicados no repositório público [Voxen-Downloads](https://github.com/thiagopcosta16-sys/Voxen-Downloads). Baixar não exige conta GitHub. O link público pode ser repassado por qualquer pessoa que o receba.
 
-O link para baixar a versão mais recente é <https://github.com/thiagopcosta16-sys/Voxen-Downloads/releases/latest>. Ainda não haverá um instalador até a primeira publicação bem-sucedida. Veja [DISTRIBUICAO.md](DISTRIBUICAO.md) para concluir a configuração de publicação.
+O link para baixar a versão mais recente é <https://github.com/thiagopcosta16-sys/Voxen-Downloads/releases/latest>. A versão 0.1.0 já está publicada; veja [DISTRIBUICAO.md](DISTRIBUICAO.md) para habilitar a publicação automática das próximas versões.
 
 Mesmo depois da distribuição do instalador, conversas e chamadas entre PCs não estarão prontas: o servidor de contas e sinalização atual só funciona localmente. A hospedagem desse serviço é uma etapa separada.
 

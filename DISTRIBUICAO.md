@@ -10,17 +10,18 @@
 
 - O código-fonte fica no repositório privado [thiagopcosta16-sys/Voxen](https://github.com/thiagopcosta16-sys/Voxen).
 - Os instaladores e manifests assinados ficam no repositório público separado [thiagopcosta16-sys/Voxen-Downloads](https://github.com/thiagopcosta16-sys/Voxen-Downloads). Ele não recebe o código-fonte.
-- Link de download da versão mais recente: <https://github.com/thiagopcosta16-sys/Voxen-Downloads/releases/latest>.
+- A versão 0.1.0 já foi publicada. Link de download da versão mais recente: <https://github.com/thiagopcosta16-sys/Voxen-Downloads/releases/latest>.
+- Link direto do instalador Windows 0.1.0: <https://github.com/thiagopcosta16-sys/Voxen-Downloads/releases/latest/download/VOXEN_0.1.0_x64-setup.exe>.
 - Não é necessário ter GitHub para baixar pelo link. O link é público: qualquer pessoa que o receber pode baixar ou repassá-lo; não há controle de identidade de quem acessa.
 - O app instalado consulta o manifesto desse repositório e instala atualizações assinadas ao iniciar.
 
-## Configuração única que falta
+## Automação das próximas versões
 
 1. A chave do atualizador já foi salva no repositório privado como `TAURI_SIGNING_PRIVATE_KEY`. Ela assina as atualizações; não enviar essa chave ao Git nem aos amigos.
 2. Criar um token de acesso pessoal de granularidade fina no GitHub, limitado ao repositório `Voxen-Downloads`, com `Contents: Read and write`. Salvar o token no repositório privado `Voxen` como segredo `VOXEN_DOWNLOADS_TOKEN`. Ele permite ao fluxo do repositório privado publicar somente instaladores e manifests no repositório público de downloads.
-3. Para publicar, atualizar a versão em `package.json`, `src-tauri/tauri.conf.json` e `src-tauri/Cargo.toml`, criar e enviar uma tag `vX.Y.Z`. `.github/workflows/release.yml` fará o build e publicará a Release.
+3. Depois de cadastrar o token, atualizar a versão em `package.json`, `src-tauri/tauri.conf.json` e `src-tauri/Cargo.toml`, criar e enviar uma tag `vX.Y.Z`. `.github/workflows/release.yml` fará o build e publicará a Release. A versão 0.1.0 foi compilada e enviada manualmente.
 
-O link acima só terá um instalador depois da primeira publicação bem-sucedida.
+O app instalado verifica atualizações assinadas ao iniciar. Enquanto o token não for cadastrado, novas versões precisam ser compiladas e publicadas manualmente.
 
 ## Limite atual para uso entre PCs
 
