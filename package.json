@@ -1,0 +1,17 @@
+{
+  "name": "voxen",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "voice:server": "node server/signaling.js"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  },
+  "dependencies": {
+    "ws": "^8.23.2"
+  }
+}

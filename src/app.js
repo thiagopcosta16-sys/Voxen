@@ -1,0 +1,2086 @@
+import { VoiceRoom } from './voice-room.js';
+import { TEST_BOTS, TestBotVoiceManager } from './test-bots.js';
+
+const INVITE_STORAGE_KEY = 'voxen.voiceInviteCode';
+function createInviteCode() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+function getInviteCode() {
+  const saved = localStorage.getItem(INVITE_STORAGE_KEY);
+  if (/^[a-f0-9]{32}$/i.test(saved ?? '')) return saved.toLowerCase();
+  const generated = createInviteCode();
+  localStorage.setItem(INVITE_STORAGE_KEY, generated);
+  return generated;
+}
+let inviteCode = getInviteCode();
+const AUDIO_STORAGE_KEY = 'voxen.audioPreferences';
+function getAudioPreferences() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(AUDIO_STORAGE_KEY) ?? '{}');
+    return {
+      inputDeviceId: typeof saved.inputDeviceId === 'string' && saved.inputDeviceId !== 'default' ? saved.inputDeviceId : '',
+      outputDeviceId: typeof saved.outputDeviceId === 'string' && saved.outputDeviceId !== 'default' ? saved.outputDeviceId : '',
+    };
+  } catch {
+    return { inputDeviceId: '', outputDeviceId: '' };
+  }
+}
+let audioPreferences = getAudioPreferences();
+const SCREEN_SHARE_STORAGE_KEY = 'voxen.screenSharePreferences';
+function getScreenSharePreferences() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SCREEN_SHARE_STORAGE_KEY) ?? '{}');
+    const [width, height] = String(saved.resolution ?? '1920x1080').split('x').map(Number);
+    return {
+      mode: saved.mode === 'custom' ? 'custom' : 'auto',
+      width: [1280, 1920, 2560].includes(width) ? width : 1920,
+      height: [720, 1080, 1440].includes(height) ? height : 1080,
+      fps: [30, 45, 60].includes(Number(saved.fps)) ? Number(saved.fps) : 60,
+    };
+  } catch {
+    return { mode: 'auto', width: 1920, height: 1080, fps: 60 };
+  }
+}
+let screenSharePreferences = getScreenSharePreferences();
+
+const toast = document.querySelector('#toast');
+let toastTimer;
+const testBotVoiceManager = new TestBotVoiceManager(() => voiceRoom.publishParticipants());
+
+document.addEventListener('contextmenu', (event) => event.preventDefault());
+
+function showToast(message) {
+  toast.textContent = message;
+  toast.classList.add('show');
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => toast.classList.remove('show'), 2800);
+}
+
+const voiceStatus = document.querySelector('#voice-status');
+const disconnectButton = document.querySelector('#disconnect-voice');
+const micButton = document.createElement('button');
+let micActivationPending = false;
+micButton.id = 'toggle-mic';
+micButton.type = 'button';
+micButton.textContent = 'MUT';
+micButton.setAttribute('aria-label', 'Ativar microfone');
+micButton.setAttribute('aria-pressed', 'true');
+micButton.title = 'Ativar microfone';
+micButton.disabled = true;
+disconnectButton.before(micButton);
+
+function createMicrophoneIcon(muted) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.classList.add('microphone-icon');
+  const paths = [
+    'M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z',
+    'M5 10v1a7 7 0 0 0 14 0v-1',
+    'M12 18v3M9 21h6',
+  ];
+  for (const pathData of paths) {
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', pathData); svg.append(path);
+  }
+  if (muted) {
+    const slash = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    slash.setAttribute('d', 'M4 4 20 20'); slash.classList.add('microphone-slash'); svg.append(slash);
+  }
+  return svg;
+}
+function createSpeakingIcon() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.classList.add('speaking-audio-icon');
+  const speaker = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  speaker.setAttribute('d', 'M3 9v6h4l5 4V5L7 9H3Z');
+  speaker.classList.add('speaker-body');
+  svg.append(speaker);
+  for (const pathData of ['M16 9a4 4 0 0 1 0 6', 'M18.5 6a8 8 0 0 1 0 12']) {
+    const wave = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    wave.setAttribute('d', pathData); svg.append(wave);
+  }
+  return svg;
+}
+
+function createScreenShareIcon() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.classList.add('screen-share-icon');
+  for (const pathData of ['M4 5h16v11H4z', 'M9 20h6', 'M12 16v4']) {
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', pathData);
+    svg.append(path);
+  }
+  const arrow = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  arrow.setAttribute('d', 'm9 10 3-3 3 3M12 7v6');
+  svg.append(arrow);
+  return svg;
+}
+
+const screenShares = new Map();
+let screenSharePending = false;
+
+function renderScreenShares() {
+  const container = document.querySelector('#voice-screen-shares');
+  if (!container) return;
+  container.replaceChildren();
+  container.hidden = screenShares.size === 0;
+  for (const [peerId, share] of screenShares) {
+    const card = document.createElement('article');
+    card.className = `screen-share-card${share.isLocal ? ' is-local' : ''}`;
+    const heading = document.createElement('div');
+    heading.className = 'screen-share-heading';
+    const title = document.createElement('strong');
+    title.textContent = share.isLocal ? 'Sua tela' : `Tela de ${share.name || 'participante'}`;
+    heading.append(title);
+    if (share.isLocal) {
+      const stop = document.createElement('button');
+      stop.type = 'button';
+      stop.className = 'screen-share-stop';
+      stop.textContent = 'Parar compartilhamento';
+      stop.addEventListener('click', () => toggleScreenShare());
+      heading.append(stop);
+    }
+    const video = document.createElement('video');
+    video.autoplay = true;
+    video.playsInline = true;
+    video.muted = share.isLocal;
+    video.srcObject = share.stream;
+    card.append(heading, video);
+    if (share.isLocal) {
+      const settings = document.createElement('button');
+      settings.type = 'button';
+      settings.className = 'screen-share-settings-overlay';
+      settings.textContent = '⚙';
+      settings.title = 'Configurações de compartilhamento';
+      settings.setAttribute('aria-label', 'Configurações de compartilhamento');
+      settings.addEventListener('click', openScreenShareSettings);
+      card.append(settings);
+    }
+    container.append(card);
+  }
+}
+
+function updateScreenShare(peerId, name, stream, isLocal) {
+  if (!stream) screenShares.delete(peerId);
+  else screenShares.set(peerId, { name, stream, isLocal });
+  renderScreenShares();
+}
+
+function renderVoiceParticipants(participants) {
+  participants = [...participants, ...testBotVoiceManager.participants];
+  const widget = document.querySelector('#voice-widget');
+  widget.hidden = !(currentView === 'community' && !voiceCallViewActive && activeVoiceCommunityId === currentCommunityId && participants.length > 0);
+  document.querySelector('#voice-widget-count').textContent = String(participants.length);
+  const people = document.querySelector('#voice-people');
+  people.replaceChildren();
+  const activeEntry = [...document.querySelectorAll('.voice-channel-entry')]
+    .find((entry) => entry.querySelector('.voice-channel')?.dataset.voiceChannel === activeVoiceChannelId);
+  const channelPeople = activeEntry?.querySelector('.voice-participants');
+  channelPeople?.replaceChildren();
+
+  if (participants.length === 0) {
+    const empty = document.createElement('span');
+    empty.className = 'voice-empty';
+    empty.textContent = 'Ninguém na sala agora';
+    people.append(empty);
+    if (channelPeople) channelPeople.textContent = 'Ninguém na sala';
+  }
+
+  participants.forEach((participant, index) => {
+    const isSelf = participant.id === voiceRoom.peerId;
+    const color = isSelf ? 'self' : ['purple', 'orange', 'blue'][index % 3];
+    const initial = participant.name.trim().charAt(0).toUpperCase() || '?';
+
+    const row = document.createElement('div');
+    row.className = 'voice-person';
+    const rowAvatar = document.createElement('span');
+    rowAvatar.className = `avatar mini ${color}${isSelf ? ' profile-avatar' : ''}`;
+    rowAvatar.textContent = initial;
+    if (isSelf && currentProfile.avatar) setImagePreview(rowAvatar, currentProfile.avatar, initial, currentProfile.avatarCrop);
+    const name = document.createElement('span');
+    name.textContent = participant.name;
+    row.append(rowAvatar, name);
+    if (participant.muted) {
+      const micState = document.createElement('span');
+      micState.className = 'muted-microphone-indicator';
+      micState.title = 'Microfone silenciado';
+      micState.setAttribute('aria-label', 'Microfone silenciado');
+      micState.append(createMicrophoneIcon(true));
+      row.append(micState);
+    } else if (participant.speaking) {
+      const speakingState = document.createElement('span');
+      speakingState.className = 'speaking-audio-indicator';
+      speakingState.title = 'Falando';
+      speakingState.setAttribute('aria-label', 'Falando');
+      speakingState.append(createSpeakingIcon());
+      row.append(speakingState);
+    }
+    people.append(row);
+    if (channelPeople) channelPeople.append(row.cloneNode(true));
+  });
+
+  document.querySelector('#voice-widget-summary').textContent = participants.length
+    ? `${participants.length} ${participants.length === 1 ? 'pessoa' : 'pessoas'} na conversa`
+    : 'Sala livre, entre para conversar';
+  document.querySelector('#voice-status-detail').textContent = `${participants.length} na sala`;
+  renderCallParticipants(participants);
+  renderVoiceCallView();
+}
+
+function renderCallParticipants(participants = []) {
+  const list = document.querySelector('#voice-call-participants');
+  if (!list) return;
+  list.replaceChildren();
+  list.dataset.count = String(participants.length);
+  participants.forEach((participant, index) => {
+    const isSelf = participant.id === voiceRoom.peerId;
+    const tile = document.createElement('article');
+    tile.className = `voice-call-tile tone-${index % 4}${participant.speaking ? ' speaking' : ''}`;
+    const avatar = document.createElement('div'); avatar.className = 'avatar voice-call-avatar';
+    setImagePreview(avatar, isSelf ? currentProfile.avatar : '', (participant.name || '?').trim().slice(0, 1).toUpperCase(), isSelf ? currentProfile.avatarCrop : null);
+    const name = document.createElement('strong'); name.className = 'voice-call-person-name';
+    name.textContent = `${participant.name || 'Participante'}${isSelf ? ' (você)' : ''}`;
+    const state = document.createElement('span'); state.className = 'voice-call-person-state';
+    if (participant.muted) { state.append(createMicrophoneIcon(true)); state.title = 'Microfone silenciado'; }
+    else if (participant.speaking) { state.append(createSpeakingIcon()); state.title = 'Falando'; }
+    tile.append(avatar, name, state); list.append(tile);
+  });
+  const channel = getSelectedVoiceChannel();
+  const connectedHere = Boolean(voiceRoom.joined && activeVoiceCommunityId === currentCommunityId && activeVoiceChannelId === channel?.id);
+  const connectingHere = Boolean(voiceRoom.joining && activeVoiceCommunityId === currentCommunityId && activeVoiceChannelId === channel?.id);
+  const empty = document.querySelector('#voice-call-empty');
+  empty.hidden = participants.length > 0;
+  empty.textContent = connectingHere ? 'Conectando à sala…' : connectedHere ? 'Aguardando outras pessoas.' : 'Entre na chamada para conversar por voz.';
+}
+
+function renderVoiceCallView() {
+  const view = document.querySelector('#voice-call-view');
+  if (!view) return;
+  view.hidden = !voiceCallViewActive;
+  messageScroll.hidden = voiceCallViewActive;
+  const channel = getSelectedVoiceChannel();
+  const connectedHere = Boolean(voiceRoom.joined && activeVoiceCommunityId === currentCommunityId && activeVoiceChannelId === channel?.id);
+  const connectingHere = Boolean(voiceRoom.joining && activeVoiceCommunityId === currentCommunityId && activeVoiceChannelId === channel?.id);
+  const participantsCount = connectedHere ? voiceRoom.participants.size + 1 + testBotVoiceManager.participants.length : 0;
+  document.querySelector('#voice-call-title').textContent = channel?.name || 'Canal de voz';
+  document.querySelector('#voice-call-status').textContent = connectingHere
+    ? 'Conectando ao canal…'
+    : connectedHere
+      ? `${participantsCount} ${participantsCount === 1 ? 'pessoa conectada' : 'pessoas conectadas'}${voiceRoom.muted ? ' · microfone silenciado' : ''}`
+      : 'Entre na chamada para conversar por voz.';
+  const join = document.querySelector('#voice-call-join'); join.hidden = connectedHere || connectingHere; join.disabled = !channel;
+  document.querySelector('#voice-call-cancel').hidden = !connectingHere;
+  const mute = document.querySelector('#voice-call-mute');
+  mute.disabled = !connectedHere || micActivationPending;
+  mute.setAttribute('aria-pressed', String(voiceRoom.muted));
+  mute.setAttribute('aria-label', voiceRoom.muted ? 'Ativar microfone' : 'Silenciar microfone');
+  mute.title = voiceRoom.muted ? 'Ativar microfone' : 'Silenciar microfone';
+  mute.replaceChildren(micActivationPending ? document.createTextNode('…') : createMicrophoneIcon(voiceRoom.muted));
+  const screen = document.querySelector('#voice-call-screen-share');
+  screen.disabled = !connectedHere || screenSharePending;
+  screen.setAttribute('aria-pressed', String(voiceRoom.screenSharing));
+  screen.setAttribute('aria-label', voiceRoom.screenSharing ? 'Parar compartilhamento de tela' : 'Compartilhar tela');
+  screen.title = voiceRoom.screenSharing ? 'Parar compartilhamento de tela' : 'Compartilhar tela';
+  screen.replaceChildren(screenSharePending ? document.createTextNode('…') : createScreenShareIcon());
+  document.querySelector('#voice-call-leave').disabled = !connectedHere;
+}
+
+function updateVoiceState(state) {
+  const active = state === 'joined';
+  const joining = state === 'connecting';
+  if (state === 'left') testBotVoiceManager.leaveAll();
+  voiceStatus.classList.toggle('hidden', !active);
+  document.querySelector('#voice-widget-name').textContent = getActiveVoiceChannel()?.name.toLocaleUpperCase() || 'VOZ';
+  document.querySelector('#voice-status-title').textContent = active
+    ? voiceRoom.muted ? 'Conectado · silenciado' : 'Conectado à sala de voz'
+    : '';
+  const widgetJoin = document.querySelector('#widget-join');
+  widgetJoin.disabled = active || joining;
+  widgetJoin.textContent = active ? 'Você está na sala' : joining ? 'Conectando…' : 'Entrar na conversa →';
+  micButton.disabled = !active || micActivationPending;
+  if (currentView === 'community') {
+    renderVoiceChannels();
+  }
+  renderVoiceCallView();
+  if (active) renderMicrophoneButton();
+}
+
+const voiceRoom = new VoiceRoom({
+  onState: updateVoiceState,
+  onParticipants: renderVoiceParticipants,
+  onLocalSpeaking: (speaking) => testBotVoiceManager.hearUser(speaking),
+  onScreenShare: updateScreenShare,
+  onError: (error) => showToast(error.message),
+});
+
+async function toggleScreenShare() {
+  if (!voiceRoom.joined || screenSharePending) return;
+  screenSharePending = true;
+  renderVoiceCallView();
+  try {
+    if (voiceRoom.screenSharing) await voiceRoom.stopScreenShare();
+    else await voiceRoom.startScreenShare(screenSharePreferences);
+  } catch (error) {
+    if (error.name !== 'AbortError') {
+      const messages = {
+        NotAllowedError: 'O compartilhamento foi cancelado ou bloqueado pelo Windows.',
+        NotFoundError: 'Nenhuma tela ou janela disponível para compartilhar.',
+        NotReadableError: 'Não foi possível capturar essa tela. Tente escolher outra janela.',
+      };
+      showToast(messages[error.name] ?? error.message ?? 'Não foi possível compartilhar a tela.');
+    }
+  } finally {
+    screenSharePending = false;
+    renderVoiceCallView();
+  }
+}
+
+async function startVoiceCall(channel = getSelectedVoiceChannel()) {
+  if (!channel) { showToast('Crie um canal de voz antes de entrar.'); return; }
+  activeVoiceChannelId = channel.id;
+  selectedVoiceChannelId = channel.id;
+  activeVoiceCommunityId = currentCommunityId;
+  renderVoiceChannels();
+  renderVoiceCallView();
+  try {
+    const community = communities.find((item) => item.id === currentCommunityId);
+    const name = community?.nicknames?.[currentProfile.username]?.trim() || currentProfile.displayName || `@${currentProfile.username}`;
+    await voiceRoom.join(channel.inviteCode, name, audioPreferences);
+    showToast(`Você entrou em ${channel.name}, silenciado.`);
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+    const messages = {
+      NotAllowedError: 'Permissão do microfone negada. Confira as permissões do Windows e do app.',
+      NotFoundError: 'Nenhum microfone disponível foi encontrado.',
+      NotReadableError: 'O microfone está ocupado ou não pôde ser aberto.',
+      OverconstrainedError: 'O microfone escolhido não está disponível. Abra as configurações de áudio e selecione outro.',
+      PermissionTimeoutError: 'O pedido de permissão do microfone não respondeu. Confira se apareceu uma janela do Windows e tente de novo.',
+    };
+    showToast(messages[error.name] ?? error.message ?? 'Não foi possível entrar no canal de voz.');
+  }
+}
+
+function handleVoiceJoinAction(channel = getSelectedVoiceChannel()) {
+  if (voiceRoom.joining) {
+    if (activeVoiceCommunityId === currentCommunityId && activeVoiceChannelId === channel?.id) return;
+    voiceRoom.cancelJoin();
+  }
+  if (voiceRoom.joined) {
+    if (activeVoiceCommunityId === currentCommunityId && activeVoiceChannelId === channel?.id) return;
+    voiceRoom.leave();
+  }
+  startVoiceCall(channel);
+}
+
+function openVoiceChannel(channel) {
+  if (!channel) return;
+  selectedVoiceChannelId = channel.id;
+  voiceCallViewActive = true;
+  document.querySelector('#composer-wrap').hidden = true;
+  document.querySelector('#channel-list').querySelectorAll('.channel').forEach((item) => item.classList.remove('active'));
+  updateConversationHeader(channel.name, 'Canal de voz', '');
+  renderVoiceChannels(); renderVoiceCallView();
+  handleVoiceJoinAction(channel);
+}
+
+function leaveVoiceCall() {
+  voiceRoom.leave();
+  renderMicrophoneButton();
+  showToast('Você saiu do canal de voz.');
+}
+
+function renderMicrophoneButton() {
+  if (micActivationPending) {
+    micButton.replaceChildren();
+    micButton.textContent = '…';
+    micButton.setAttribute('aria-label', 'Aguardando permissão do microfone');
+    micButton.title = 'Aguardando permissão do microfone';
+    micButton.setAttribute('aria-pressed', 'true');
+    renderVoiceCallView();
+    return;
+  }
+  const muted = voiceRoom.muted;
+  micButton.replaceChildren(createMicrophoneIcon(muted));
+  micButton.setAttribute('aria-label', muted ? 'Ativar microfone' : 'Silenciar microfone');
+  micButton.setAttribute('aria-pressed', String(muted));
+  micButton.title = muted ? 'Ativar microfone' : 'Silenciar microfone';
+  renderVoiceCallView();
+}
+
+async function toggleMicrophone() {
+  if (!voiceRoom.joined || micActivationPending) return;
+  if (voiceRoom.muted) {
+    const hasLiveMicrophone = voiceRoom.localStream?.getAudioTracks().some((track) => track.readyState === 'live');
+    micActivationPending = true;
+    micButton.disabled = true;
+    renderMicrophoneButton();
+    try {
+      if (!hasLiveMicrophone) await voiceRoom.setInputDevice(audioPreferences.inputDeviceId);
+      voiceRoom.setMuted(false);
+      showToast('Microfone ativado.');
+    } catch (error) {
+      const message = error.name === 'NotAllowedError'
+        ? 'Permissão do microfone negada. Você continua silenciado.'
+        : error.name === 'NotFoundError' || error.name === 'OverconstrainedError'
+          ? 'Microfone indisponível. Escolha outro nas configurações de áudio.'
+          : error.name === 'PermissionTimeoutError'
+            ? 'A permissão do microfone não respondeu. Você continua silenciado; tente novamente.'
+          : 'Não foi possível ativar o microfone. Você continua silenciado.';
+      showToast(message);
+    } finally {
+      micActivationPending = false;
+      micButton.disabled = !voiceRoom.joined;
+    }
+  } else {
+    voiceRoom.setMuted(true);
+    showToast('Microfone silenciado.');
+  }
+  renderMicrophoneButton();
+}
+
+const communitiesStorageKey = 'voxen.communities';
+const messagesStorageKey = 'voxen.localMessages';
+const TEST_BOT_STATE_KEY = 'voxen.testBots';
+function loadTestBotState() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(TEST_BOT_STATE_KEY) ?? '{}');
+    const knownBots = new Set(TEST_BOTS.map((bot) => bot.id));
+    const cleanList = (list) => Array.isArray(list) ? [...new Set(list.filter((id) => knownBots.has(id)))] : [];
+    const communities = saved.communities && typeof saved.communities === 'object' ? saved.communities : {};
+    return {
+      dms: cleanList(saved.dms),
+      communities: Object.fromEntries(Object.entries(communities).map(([id, list]) => [id, cleanList(list)])),
+    };
+  } catch { return { dms: [], communities: {} }; }
+}
+let testBotState = loadTestBotState();
+function saveTestBotState() { localStorage.setItem(TEST_BOT_STATE_KEY, JSON.stringify(testBotState)); }
+function testBotById(id) { return TEST_BOTS.find((bot) => bot.id === id) ?? null; }
+function getTestBotFriend(bot) {
+  return { id: `testbot:${bot.id}`, displayName: bot.name, username: bot.id.replace('-', '_'), tag: 'BOT', avatar: '', isTestBot: true, botId: bot.id };
+}
+let profileStorageKey = 'voxen.profile';
+const profileMediaDbName = 'voxen.profile-media';
+const ACCOUNT_TOKEN_KEY = 'voxen.accountToken';
+const ACCOUNT_API = 'http://127.0.0.1:17315/api';
+let currentAccount = null;
+let friendsState = { friends: [], incoming: [], outgoing: [] };
+let activeDmUser = null;
+let dmRefreshTimer = 0;
+let friendsRefreshTimer = 0;
+let dmMessageSignature = '';
+let profileBannerUrl = '';
+let profileBannerDraftUrl = '';
+let profileBannerDraftBlob = null;
+let profileBannerRemoved = false;
+let profileBannerDbPromise = null;
+localStorage.removeItem('voxen.dmContacts');
+let currentProfile = loadProfile();
+let communities = loadCommunities();
+let localMessages = loadLocalMessages();
+let currentCommunityId = null;
+let currentView = 'empty';
+let activeConversationKey = null;
+let activeVoiceCommunityId = null;
+let activeVoiceChannelId = null;
+let selectedVoiceChannelId = null;
+let voiceCallViewActive = false;
+let editingVoiceChannelId = null;
+const messageScroll = document.querySelector('#message-scroll');
+
+function loadProfile(storageKey = profileStorageKey) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
+    return {
+      displayName: typeof saved.displayName === 'string' && saved.displayName.trim() ? saved.displayName.trim() : 'Você',
+      username: typeof saved.username === 'string' && /^[a-z0-9_]{3,24}$/.test(saved.username) ? saved.username : 'voxen',
+      birthDate: typeof saved.birthDate === 'string' ? saved.birthDate : '',
+      bio: typeof saved.bio === 'string' ? saved.bio.slice(0, 160) : '',
+      avatar: typeof saved.avatar === 'string' && saved.avatar.startsWith('data:image/') ? saved.avatar : '',
+      avatarCrop: normalizeCrop(saved.avatarCrop),
+      bannerId: typeof saved.bannerId === 'string' ? saved.bannerId : '',
+      bannerType: saved.bannerType === 'video' ? 'video' : 'image',
+      bannerCrop: normalizeCrop(saved.bannerCrop),
+      bannerEffect: normalizeBannerEffect(saved.bannerEffect),
+    };
+  } catch {
+    return { displayName: 'Você', username: 'voxen', birthDate: '', bio: '', avatar: '', avatarCrop: normalizeCrop(), bannerId: '', bannerType: 'image', bannerCrop: normalizeCrop(), bannerEffect: 'gradient' };
+  }
+}
+function saveProfile() { localStorage.setItem(profileStorageKey, JSON.stringify(currentProfile)); }
+async function accountRequest(path, options = {}) {
+  const token = localStorage.getItem(ACCOUNT_TOKEN_KEY);
+  const response = await fetch(`${ACCOUNT_API}${path}`, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.headers || {}) },
+  });
+  let data = {};
+  try { data = await response.json(); } catch {}
+  if (!response.ok) throw new Error(data.error || `Erro ${response.status}`);
+  return data;
+}
+function accountErrorMessage(error) {
+  const messages = {
+    invalid_credentials: 'E-mail ou senha incorretos.', login_required: 'Entre na sua conta para usar essa função.',
+    invalid_email: 'Digite um e-mail válido.', invalid_password: 'A senha precisa ter entre 8 e 128 caracteres.',
+    email_taken: 'Já existe uma conta com esse e-mail.', username_taken: 'Esse @ já está sendo usado.',
+    invalid_username: 'O @ deve ter de 3 a 24 letras, números ou _.', invalid_display_name: 'O nome precisa ter até 32 caracteres.',
+    invalid_avatar: 'A foto de perfil não pôde ser sincronizada. Escolha uma imagem menor.',
+    request_too_large: 'Os dados enviados excederam o limite. Tente uma foto menor.', server_error: 'O servidor local não conseguiu concluir a solicitação.',
+    user_not_found: 'Não encontrei uma conta com esse @ ou #.', cannot_add_self: 'Você não pode adicionar sua própria conta.',
+    already_friends: 'Essa pessoa já está na sua lista de amigos.', request_already_sent: 'O pedido já foi enviado.',
+    friendship_required: 'Vocês precisam ser amigos para conversar.',
+  };
+  if (error instanceof TypeError) return 'Não consegui conectar ao servidor local do VOXEN. Inicie o app pelo atalho de desenvolvimento.';
+  return messages[error.message] || error.message || 'Não foi possível concluir a ação.';
+}
+function applyAccountUser(user) {
+  currentAccount = user;
+  currentProfile = {
+    ...currentProfile,
+    displayName: user.displayName, username: user.username, bio: user.bio || '',
+    tag: user.tag, email: user.email || currentProfile.email || '',
+    avatar: typeof user.avatar === 'string' ? user.avatar : currentProfile.avatar,
+  };
+  saveProfile(); updateProfileAppearance(); profileFieldsLoaded = false; updateTestBotAccess();
+}
+async function startAccountSession(data) {
+  localStorage.setItem(ACCOUNT_TOKEN_KEY, data.token);
+  currentAccount = data.user;
+  profileStorageKey = `voxen.profile.${data.user.id}`;
+  currentProfile = loadProfile(profileStorageKey);
+  applyAccountUser(data.user);
+  document.querySelector('#account-dialog').close();
+  document.querySelector('#account-logout').hidden = false;
+  await refreshFriends();
+  if (currentView === 'dm') { clearInterval(friendsRefreshTimer); friendsRefreshTimer = window.setInterval(refreshFriends, 6000); }
+  showToast(`Conectado como @${currentAccount.username}#${currentAccount.tag}.`);
+}
+async function restoreAccountSession() {
+  if (!localStorage.getItem(ACCOUNT_TOKEN_KEY)) return;
+  try {
+    const { user } = await accountRequest('/me');
+    profileStorageKey = `voxen.profile.${user.id}`;
+    currentProfile = loadProfile(profileStorageKey);
+    applyAccountUser(user);
+    document.querySelector('#account-logout').hidden = false;
+    await refreshFriends();
+  } catch {
+    localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+    currentAccount = null;
+    updateTestBotAccess();
+  }
+}
+function normalizeCrop(value) {
+  const clamp = (number, fallback, min, max) => Number.isFinite(Number(number)) ? Math.min(max, Math.max(min, Number(number))) : fallback;
+  return { x: clamp(value?.x, 50, 0, 100), y: clamp(value?.y, 50, 0, 100), zoom: clamp(value?.zoom, 100, 50, 200) };
+}
+function normalizeBannerEffect(value) { return ['none', 'gradient', 'blur'].includes(value) ? value : 'gradient'; }
+function applyMediaCrop(element, crop) {
+  const normalized = normalizeCrop(crop);
+  element.style.objectPosition = `${normalized.x}% ${normalized.y}%`;
+  element.style.transform = `scale(${normalized.zoom / 100})`;
+  element.style.transformOrigin = `${normalized.x}% ${normalized.y}%`;
+}
+function openProfileMediaDb() {
+  if (!('indexedDB' in window)) return Promise.reject(new Error('O armazenamento de mídia não está disponível neste app.'));
+  if (!profileBannerDbPromise) profileBannerDbPromise = new Promise((resolve, reject) => {
+    const request = indexedDB.open(profileMediaDbName, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('banners', { keyPath: 'id' });
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Não foi possível abrir o armazenamento do banner.'));
+  });
+  return profileBannerDbPromise;
+}
+async function saveBannerBlob(id, blob) {
+  const db = await openProfileMediaDb();
+  await new Promise((resolve, reject) => {
+    const transaction = db.transaction('banners', 'readwrite');
+    transaction.objectStore('banners').put({ id, blob });
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error('Não foi possível salvar o banner.'));
+    transaction.onabort = () => reject(transaction.error || new Error('O salvamento do banner foi cancelado.'));
+  });
+}
+async function loadBannerBlob(id) {
+  const db = await openProfileMediaDb();
+  return new Promise((resolve, reject) => {
+    const request = db.transaction('banners', 'readonly').objectStore('banners').get(id);
+    request.onsuccess = () => resolve(request.result?.blob || null);
+    request.onerror = () => reject(request.error || new Error('Não foi possível carregar o banner.'));
+  });
+}
+async function deleteBannerBlob(id) {
+  if (!id) return;
+  const db = await openProfileMediaDb();
+  await new Promise((resolve, reject) => {
+    const transaction = db.transaction('banners', 'readwrite');
+    transaction.objectStore('banners').delete(id);
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error('Não foi possível remover o banner antigo.'));
+  });
+}
+function setImagePreview(element, image, fallback, crop = null) {
+  element.replaceChildren();
+  if (image) {
+    const img = document.createElement('img'); img.src = image; img.alt = ''; applyMediaCrop(img, crop); element.append(img);
+  } else element.textContent = fallback;
+}
+function appendBannerTransition(element, effect) {
+  if (effect === 'none') return;
+  const transition = document.createElement('div');
+  transition.className = `banner-transition${effect === 'blur' ? ' with-blur' : ''}`;
+  transition.setAttribute('aria-hidden', 'true');
+  element.append(transition);
+}
+function setBannerPreview(element, url, type, crop, effect = 'gradient') {
+  element.replaceChildren();
+  if (!url) { const empty = document.createElement('span'); empty.textContent = 'Prévia do banner'; element.append(empty); return; }
+  const media = document.createElement(type === 'video' ? 'video' : 'img');
+  media.src = url;
+  if (type === 'video') { media.autoplay = true; media.loop = true; media.muted = true; media.playsInline = true; }
+  else media.alt = 'Prévia do banner do perfil';
+  applyMediaCrop(media, crop); element.append(media); appendBannerTransition(element, effect);
+}
+async function readImageFile(file) {
+  if (!file) return '';
+  if (!file.type.startsWith('image/')) throw new Error('Escolha um arquivo de imagem.');
+  if (file.size > 8 * 1024 * 1024) throw new Error('A imagem precisa ter até 8 MB.');
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 320 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas.toDataURL('image/webp', 0.78);
+}
+function updateProfileAppearance() {
+  document.querySelector('#profile-display-name').textContent = currentProfile.displayName;
+  document.querySelector('#profile-at-handle').textContent = `@${currentProfile.username}`;
+  document.querySelector('#profile-discriminator').textContent = currentAccount?.tag ? `#${currentAccount.tag}` : '';
+  const accountStatus = document.querySelector('#profile-account-status');
+  accountStatus.textContent = currentAccount ? 'conectado' : '';
+  accountStatus.hidden = !currentAccount;
+  const privateBio = document.querySelector('#profile-private-bio');
+  privateBio.textContent = currentProfile.bio || '';
+  privateBio.hidden = !currentProfile.bio;
+  const accountButton = document.querySelector('#account-open');
+  if (accountButton) accountButton.textContent = currentAccount ? `Conta · ${currentAccount.email || currentAccount.username}` : 'Entrar ou criar conta';
+  setImagePreview(document.querySelector('#profile-avatar-small'), currentProfile.avatar, currentProfile.displayName[0].toUpperCase(), currentProfile.avatarCrop);
+  if (currentView === 'community') renderMembers();
+  refreshProfileBanner();
+}
+async function refreshProfileBanner() {
+  if (!currentProfile.bannerId) return;
+  const bannerId = currentProfile.bannerId;
+  try {
+    const blob = await loadBannerBlob(bannerId);
+    if (!blob || currentProfile.bannerId !== bannerId) return;
+    const previousUrl = profileBannerUrl;
+    profileBannerUrl = URL.createObjectURL(blob);
+    if (currentView === 'community') renderMembers();
+    if (profileFieldsLoaded) renderProfileBannerPreview();
+    if (previousUrl && previousUrl !== profileBannerDraftUrl) URL.revokeObjectURL(previousUrl);
+  } catch (error) { showToast(error.message); }
+}
+updateProfileAppearance();
+
+function loadCommunities() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(communitiesStorageKey) ?? '[]');
+    if (Array.isArray(saved)) return saved.filter((item) => item && typeof item.id === 'string' && typeof item.name === 'string')
+      .map((item) => {
+        const channels = Array.isArray(item.channels) ? item.channels.filter((channel) => typeof channel === 'string') : [];
+        let voiceChannels = Array.isArray(item.voiceChannels)
+          ? item.voiceChannels.filter((channel) => channel && typeof channel.id === 'string' && typeof channel.name === 'string')
+              .map((channel) => ({
+                id: channel.id,
+                name: channel.name,
+                inviteCode: /^[a-f0-9]{32}$/i.test(channel.inviteCode ?? '') ? channel.inviteCode.toLowerCase() : createInviteCode(),
+              }))
+          : [];
+        if (!voiceChannels.length && typeof item.voiceRoomName === 'string') {
+          voiceChannels = [{ id: `voice-${crypto.randomUUID()}`, name: item.voiceRoomName, inviteCode }];
+        }
+        return {
+          ...item,
+          channels: channels.length ? channels : ['geral'],
+          voiceChannels,
+          icon: typeof item.icon === 'string' && item.icon.startsWith('data:image/') ? item.icon : '',
+          nicknames: item.nicknames && typeof item.nicknames === 'object' ? item.nicknames : {},
+        };
+      });
+  } catch {}
+  return [];
+}
+function loadLocalMessages() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(messagesStorageKey) ?? '{}');
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+    // Remove históricos da interface de demonstração anterior.
+    Object.keys(saved).filter((key) => key.startsWith('dm:') || key.startsWith('server:')).forEach((key) => delete saved[key]);
+    localStorage.setItem(messagesStorageKey, JSON.stringify(saved));
+    return saved;
+  } catch { return {}; }
+}
+function saveCommunities() { localStorage.setItem(communitiesStorageKey, JSON.stringify(communities)); }
+function saveLocalMessages() { localStorage.setItem(messagesStorageKey, JSON.stringify(localMessages)); }
+function getKey(communityId, channel) { return `community:${communityId}:${channel}`; }
+function getSelectedVoiceChannel() {
+  const community = communities.find((item) => item.id === currentCommunityId);
+  return community?.voiceChannels?.find((channel) => channel.id === selectedVoiceChannelId)
+    || community?.voiceChannels?.find((channel) => channel.id === activeVoiceChannelId)
+    || community?.voiceChannels?.[0] || null;
+}
+function getActiveVoiceChannel() {
+  const community = communities.find((item) => item.id === activeVoiceCommunityId);
+  return community?.voiceChannels?.find((channel) => channel.id === activeVoiceChannelId) || null;
+}
+function displayTime(timestamp) {
+  return new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit' }).format(new Date(timestamp));
+}
+function isOwnMessage(record) {
+  if (typeof record.isMe === 'boolean') return record.isMe;
+  return record.sender === 'Você' || record.sender === currentProfile.displayName;
+}
+function messageSenderKey(record) {
+  if (isOwnMessage(record)) return `self:${currentProfile.username}`;
+  const stableId = typeof record.userId === 'string' && record.userId ? record.userId : (record.sender || '?').trim().toLocaleLowerCase();
+  return `user:${stableId}`;
+}
+function messageTimestamp(record) {
+  if (typeof record.createdAt === 'number') return record.createdAt;
+  const parsed = Date.parse(record.createdAt || record.timestamp || '');
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+function shouldGroupMessage(record, previous) {
+  if (!previous || messageSenderKey(record) !== messageSenderKey(previous)) return false;
+  const difference = messageTimestamp(record) - messageTimestamp(previous);
+  return difference >= 0 && difference <= 5 * 60 * 1000;
+}
+function makeMessage(record, grouped = false, continuesGroup = false) {
+  const article = document.createElement('article');
+  article.className = `message${grouped ? ' message-continuation' : ''}${continuesGroup ? ' message-group-start' : ''}`;
+  const avatar = document.createElement('div');
+  const isSelf = isOwnMessage(record);
+  const sender = isSelf ? currentProfile.displayName : (record.sender || '?');
+  avatar.className = `avatar ${isSelf ? 'self profile-avatar' : (record.color || 'purple')}`;
+  avatar.textContent = sender.slice(0, 1).toUpperCase();
+  const avatarSource = isSelf ? currentProfile.avatar : record.avatar;
+  if (avatarSource) { const image = document.createElement('img'); image.src = avatarSource; image.alt = ''; avatar.replaceChildren(image); }
+  const body = document.createElement('div');
+  const meta = document.createElement('div');
+  meta.className = 'message-meta';
+  const name = document.createElement('strong'); name.textContent = sender;
+  const time = document.createElement('span'); time.textContent = record.time || displayTime(record.createdAt || Date.now());
+  const text = document.createElement('p'); text.textContent = record.text || '';
+  meta.append(name, time); body.append(meta, text); article.append(avatar, body);
+  article.setAttribute('aria-label', `${sender}, ${time.textContent}: ${text.textContent}`);
+  return article;
+}
+function createWelcome(title, description) {
+  const block = document.createElement('div'); block.className = 'welcome-block';
+  const icon = document.createElement('div'); icon.className = 'welcome-icon'; icon.textContent = '✳';
+  const eyebrow = document.createElement('p'); eyebrow.className = 'eyebrow'; eyebrow.textContent = 'VOCÊ CHEGOU AO';
+  const heading = document.createElement('h2'); heading.textContent = title;
+  const text = document.createElement('p'); text.textContent = description;
+  const rule = document.createElement('div'); rule.className = 'welcome-rule';
+  block.append(icon, eyebrow, heading, text, rule); return block;
+}
+function renderMessages(title, description) {
+  messageScroll.replaceChildren();
+  messageScroll.append(createWelcome(title, description));
+  const saved = localMessages[activeConversationKey] || [];
+  let previous = null;
+  saved.forEach((record, index) => {
+    const grouped = shouldGroupMessage(record, previous);
+    const continuesGroup = saved[index + 1] ? shouldGroupMessage(saved[index + 1], record) : false;
+    messageScroll.append(makeMessage(record, grouped, continuesGroup));
+    previous = record;
+  });
+  messageScroll.scrollTop = messageScroll.scrollHeight;
+}
+function appendLocalConversationMessage(key, record) {
+  localMessages[key] ||= [];
+  const previous = localMessages[key].at(-1) || null;
+  const grouped = shouldGroupMessage(record, previous);
+  localMessages[key].push(record);
+  saveLocalMessages();
+  if (key !== activeConversationKey || messageScroll.hidden) return;
+  if (grouped) messageScroll.querySelector('.message:last-of-type')?.classList.add('message-group-start');
+  messageScroll.append(makeMessage(record, grouped));
+  messageScroll.scrollTo({ top: messageScroll.scrollHeight, behavior: 'smooth' });
+}
+function scheduleTestBotReplies(botIds, key) {
+  botIds.map(testBotById).filter(Boolean).forEach((bot, index) => {
+    window.setTimeout(() => {
+      const now = Date.now();
+      appendLocalConversationMessage(key, {
+        sender: bot.name, userId: `testbot:${bot.id}`, isMe: false, text: 'oi para recebeu',
+        createdAt: now, time: displayTime(now), color: 'purple',
+      });
+    }, 350 + index * 180);
+  });
+}
+function renderChannels() {
+  const list = document.querySelector('#channel-list');
+  list.replaceChildren();
+  const community = communities.find((item) => item.id === currentCommunityId);
+  (community?.channels || []).forEach((channel) => {
+    const button = document.createElement('button');
+    button.className = 'channel'; button.dataset.channel = channel;
+    const hash = document.createElement('span'); hash.className = 'hash'; hash.textContent = '#';
+    button.append(hash, document.createTextNode(` ${channel}`));
+    list.append(button);
+  });
+}
+function renderVoiceChannels() {
+  const list = document.querySelector('#voice-channel-list');
+  list.replaceChildren();
+  const community = communities.find((item) => item.id === currentCommunityId);
+  (community?.voiceChannels || []).forEach((channel) => {
+    const entry = document.createElement('div'); entry.className = 'voice-channel-entry';
+    const button = document.createElement('button');
+    button.className = 'voice-channel'; button.dataset.voiceChannel = channel.id;
+    const icon = document.createElement('span'); icon.className = 'voice-channel-icon'; icon.textContent = '◖';
+    const name = document.createElement('span'); name.className = 'voice-channel-name'; name.textContent = channel.name;
+    const state = document.createElement('small'); state.className = 'voice-channel-state';
+    if (channel.id === selectedVoiceChannelId) button.classList.add('active');
+    if (channel.id === activeVoiceChannelId && activeVoiceCommunityId === currentCommunityId) {
+      state.textContent = voiceRoom.joined ? 'Conectado' : voiceRoom.joining ? 'Conectando…' : '';
+    }
+    button.append(icon, name, state);
+    const tools = document.createElement('span'); tools.className = 'voice-channel-tools';
+    const rename = document.createElement('button'); rename.type = 'button'; rename.dataset.voiceAction = 'rename'; rename.dataset.voiceChannel = channel.id; rename.setAttribute('aria-label', `Renomear ${channel.name}`); rename.title = 'Renomear'; rename.textContent = '✎';
+    const remove = document.createElement('button'); remove.type = 'button'; remove.dataset.voiceAction = 'delete'; remove.dataset.voiceChannel = channel.id; remove.setAttribute('aria-label', `Excluir ${channel.name}`); remove.title = 'Excluir'; remove.textContent = '×';
+    tools.append(rename, remove);
+    entry.append(button, tools);
+    if (channel.id === activeVoiceChannelId && activeVoiceCommunityId === currentCommunityId && (voiceRoom.joined || voiceRoom.joining)) {
+      const participants = document.createElement('div'); participants.className = 'voice-participants';
+      if (voiceRoom.joined) participants.textContent = voiceRoom.participants.size ? '' : 'Ninguém na sala';
+      entry.append(participants);
+    }
+    list.append(entry);
+  });
+  // Rebuilds replace the voice channel DOM; restore the current roster at once
+  // so a click on the already-connected channel never flashes an empty state.
+  if (voiceRoom.joined && activeVoiceCommunityId === currentCommunityId) voiceRoom.publishParticipants();
+}
+function renderMembers() {
+  const group = document.querySelector('#member-group');
+  group.replaceChildren();
+  const communityBots = (testBotState.communities[currentCommunityId] ?? []).map(testBotById).filter(Boolean);
+  const heading = document.createElement('p'); heading.textContent = `ONLINE — ${communityBots.length + 1}`; group.append(heading);
+  const community = communities.find((item) => item.id === currentCommunityId);
+  const displayName = community?.nicknames?.[currentProfile.username]?.trim() || currentProfile.displayName;
+  const card = document.createElement('div'); card.className = 'member-profile-card';
+  if (profileBannerUrl) {
+    const banner = document.createElement('div'); banner.className = 'member-profile-banner';
+    banner.dataset.effect = normalizeBannerEffect(currentProfile.bannerEffect);
+    const mediaFrame = document.createElement('div'); mediaFrame.className = 'member-profile-banner-media';
+    const media = document.createElement(currentProfile.bannerType === 'video' ? 'video' : 'img');
+    media.src = profileBannerUrl;
+    if (currentProfile.bannerType === 'video') { media.autoplay = true; media.loop = true; media.muted = true; media.playsInline = true; }
+    else media.alt = 'Banner do perfil';
+    applyMediaCrop(media, currentProfile.bannerCrop); mediaFrame.append(media);
+    appendBannerTransition(mediaFrame, normalizeBannerEffect(currentProfile.bannerEffect));
+    banner.append(mediaFrame);
+    const avatar = document.createElement('div'); avatar.className = 'avatar self member-profile-avatar';
+    setImagePreview(avatar, currentProfile.avatar, displayName[0].toUpperCase(), currentProfile.avatarCrop);
+    banner.append(avatar); card.append(banner);
+  }
+  const row = document.createElement('div'); row.className = `member-profile-info${profileBannerUrl ? ' has-banner' : ''}`;
+  if (!profileBannerUrl) {
+    const avatar = document.createElement('div'); avatar.className = 'avatar self member-profile-avatar-inline';
+    setImagePreview(avatar, currentProfile.avatar, displayName[0].toUpperCase(), currentProfile.avatarCrop);
+    row.append(avatar);
+  }
+  const copy = document.createElement('span'); copy.className = 'member-profile-copy';
+  const label = document.createElement('strong'); label.textContent = displayName;
+  const username = document.createElement('small'); username.textContent = `@${currentProfile.username}`;
+  copy.append(label, username);
+  if (currentAccount?.tag) { const tag = document.createElement('small'); tag.textContent = `#${currentAccount.tag}`; copy.append(tag); }
+  row.append(copy); card.append(row); group.append(card);
+  card.tabIndex = 0; card.setAttribute('role', 'button');
+  card.setAttribute('aria-label', `Ver perfil de ${displayName}`);
+  card.title = 'Clique para ver o perfil';
+  card.addEventListener('click', () => showProfileDetails({ ...currentProfile, displayName }, profileBannerUrl));
+  card.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); showProfileDetails({ ...currentProfile, displayName }, profileBannerUrl); }
+  });
+  communityBots.forEach((bot) => {
+    const entry = document.createElement('button');
+    entry.type = 'button'; entry.className = 'member test-bot-member';
+    const avatar = document.createElement('span'); avatar.className = 'avatar purple'; avatar.textContent = bot.name[0].toUpperCase();
+    const name = document.createElement('span'); name.className = 'test-bot-member-name'; name.textContent = bot.name;
+    const badge = document.createElement('small'); badge.textContent = 'BOT';
+    entry.append(avatar, name, badge);
+    entry.addEventListener('click', () => openTestBotConversation(bot));
+    group.append(entry);
+  });
+}
+function showProfileDetails(profile, bannerUrl = '') {
+  const content = document.querySelector('#profile-detail-content'); content.replaceChildren();
+  const banner = document.createElement('div'); banner.className = 'profile-detail-banner';
+  if (bannerUrl) {
+    const media = document.createElement(profile.bannerType === 'video' ? 'video' : 'img'); media.src = bannerUrl;
+    if (profile.bannerType === 'video') { media.autoplay = true; media.loop = true; media.muted = true; media.playsInline = true; }
+    else media.alt = 'Banner do perfil';
+    if (profile.bannerCrop) applyMediaCrop(media, profile.bannerCrop);
+    banner.append(media);
+  }
+  const avatar = document.createElement('div'); avatar.className = 'avatar profile-detail-avatar';
+  setImagePreview(avatar, profile.avatar || '', (profile.displayName || '?').slice(0, 1).toUpperCase(), profile.avatarCrop);
+  const name = document.createElement('h2'); name.id = 'profile-detail-name'; name.textContent = profile.displayName || 'Perfil';
+  const handle = document.createElement('p'); handle.className = 'profile-detail-handle';
+  handle.textContent = `@${profile.username || 'voxen'}${profile.tag ? `#${profile.tag}` : ''}`;
+  const bioTitle = document.createElement('p'); bioTitle.className = 'eyebrow profile-detail-bio-label'; bioTitle.textContent = 'SOBRE MIM';
+  const bio = document.createElement('p'); bio.className = 'profile-detail-bio'; bio.textContent = profile.bio?.trim() || 'Esta pessoa ainda não escreveu uma bio.';
+  content.append(banner, avatar, name, handle, bioTitle, bio);
+  document.querySelector('#profile-detail-dialog').showModal();
+}
+async function openFriendProfile(user) {
+  try {
+    const { user: profile } = await accountRequest(`/users/${encodeURIComponent(user.id)}`);
+    showProfileDetails(profile);
+  } catch (error) { showToast(accountErrorMessage(error)); }
+}
+function updateConversationHeader(title, topic, prefix = '#') {
+  const prefixElement = document.querySelector('#conversation-prefix');
+  prefixElement.hidden = !prefix; prefixElement.textContent = prefix;
+  document.querySelector('#channel-title').textContent = title;
+  document.querySelector('.topbar-divider').hidden = !topic;
+  document.querySelector('.channel-topic').textContent = topic;
+}
+function renderCommunityRail() {
+  const list = document.querySelector('#server-list'); list.replaceChildren();
+  communities.forEach((community) => {
+    const button = document.createElement('button'); button.className = 'server-icon';
+    button.dataset.community = community.id;
+    if (community.icon) { const image = document.createElement('img'); image.src = community.icon; image.alt = ''; button.append(image); }
+    else button.textContent = community.name.trim()[0].toUpperCase();
+    button.title = community.name; button.setAttribute('aria-label', `Comunidade ${community.name}`);
+    button.classList.toggle('selected', currentView === 'community' && community.id === currentCommunityId);
+    list.append(button);
+  });
+}
+function setCommunityHeaderIcon(community) {
+  const icon = document.querySelector('#community-header-icon');
+  icon.replaceChildren();
+  if (community.icon) { const image = document.createElement('img'); image.src = community.icon; image.alt = ''; icon.append(image); }
+  else icon.textContent = community.name.trim()[0]?.toUpperCase() || '?';
+}
+function openCommunity(communityId, channel = 'geral') {
+  const community = communities.find((item) => item.id === communityId); if (!community) return;
+  clearInterval(dmRefreshTimer); clearInterval(friendsRefreshTimer); activeDmUser = null;
+  currentView = 'community'; currentCommunityId = communityId;
+  voiceCallViewActive = false; document.querySelector('#voice-call-view').hidden = true; messageScroll.hidden = false;
+  const voiceChannels = community.voiceChannels || [];
+  if (!voiceChannels.some((item) => item.id === selectedVoiceChannelId))
+    selectedVoiceChannelId = voiceChannels.find((item) => item.id === activeVoiceChannelId && activeVoiceCommunityId === communityId)?.id || voiceChannels[0]?.id || null;
+  activeConversationKey = getKey(communityId, channel);
+  document.querySelector('.app-shell').classList.remove('dm-mode');
+  document.querySelector('#dm-sidebar').hidden = true;
+  document.querySelector('#community-header').hidden = false;
+  document.querySelector('#community-sidebar-empty').hidden = true;
+  document.querySelector('#text-channel-heading').hidden = false;
+  document.querySelector('#community-title').textContent = community.name;
+  setCommunityHeaderIcon(community);
+  document.querySelector('#members-title-text').textContent = 'NA COMUNIDADE';
+  document.querySelector('#member-group').hidden = false;
+  document.querySelector('#voice-widget').hidden = true;
+  document.querySelector('#voice-heading').hidden = false;
+  document.querySelector('#voice-invite-open').hidden = false;
+  document.querySelector('#voice-channel-list').hidden = false;
+  renderCommunityRail(); renderChannels(); renderVoiceChannels(); renderMembers();
+  document.querySelector('#voice-widget-name').textContent = getSelectedVoiceChannel()?.name.toLocaleUpperCase() || 'VOZ';
+  if (voiceRoom.joined && activeVoiceCommunityId === currentCommunityId) voiceRoom.publishParticipants();
+  document.querySelector('#open-dms').classList.remove('selected');
+  selectChannel(channel, false);
+}
+function selectChannel(channel, announce = true) {
+  const community = communities.find((item) => item.id === currentCommunityId);
+  if (!community || !community.channels.includes(channel)) return;
+  activeConversationKey = getKey(currentCommunityId, channel);
+  voiceCallViewActive = false; document.querySelector('#voice-call-view').hidden = true; messageScroll.hidden = false;
+  document.querySelectorAll('.channel').forEach((item) => item.classList.toggle('active', item.dataset.channel === channel));
+  updateConversationHeader(channel, community.name);
+  document.querySelector('#message-input').placeholder = `Conversar em #${channel}`;
+  document.querySelector('#composer-wrap').hidden = false;
+  renderMessages(`# ${channel}`, `Canal de texto da comunidade ${community.name}.`);
+  if (voiceRoom.joined && activeVoiceCommunityId === currentCommunityId) voiceRoom.publishParticipants();
+  if (announce) showToast(`#${channel}`);
+}
+function renderDmList() {
+  const list = document.querySelector('#dm-list');
+  list.replaceChildren();
+  const botFriends = testBotState.dms.map(testBotById).filter(Boolean).map(getTestBotFriend);
+  const contacts = [...friendsState.friends, ...botFriends];
+  for (const friend of contacts) {
+    const row = document.createElement('div'); row.className = 'dm-contact-row';
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'dm-contact';
+    button.classList.toggle('active', activeDmUser?.id === friend.id);
+    const avatar = document.createElement('span'); avatar.className = 'avatar';
+    setImagePreview(avatar, friend.avatar, (friend.displayName || '?').slice(0, 1).toUpperCase());
+    const copy = document.createElement('span'); copy.className = 'dm-contact-copy';
+    const name = document.createElement('strong'); name.textContent = friend.displayName;
+    const handle = document.createElement('small'); handle.textContent = `@${friend.username}#${friend.tag}`;
+    copy.append(name, handle); button.append(avatar, copy);
+    button.addEventListener('click', () => openDirectConversation(friend));
+    const profileButton = document.createElement('button'); profileButton.type = 'button'; profileButton.className = 'dm-profile-button';
+    profileButton.textContent = 'ⓘ'; profileButton.title = `Ver perfil de ${friend.displayName}`;
+    profileButton.setAttribute('aria-label', `Ver perfil de ${friend.displayName}`);
+    profileButton.addEventListener('click', () => friend.isTestBot
+      ? showProfileDetails({ displayName: friend.displayName, username: friend.username, tag: 'BOT', bio: 'Bot local para testar mensagens privadas e chamadas.' })
+      : openFriendProfile(friend));
+    row.append(button, profileButton); list.append(row);
+  }
+  const empty = contacts.length === 0;
+  document.querySelector('#dm-empty-note').hidden = !empty;
+  document.querySelector('#dm-empty-note').textContent = !currentAccount
+    ? 'Entre na conta para amigos reais; bots locais podem ser adicionados para testar.' : 'Ainda não há amigos. Use + para adicionar alguém.';
+  const requests = document.querySelector('#friend-request-list'); requests.replaceChildren();
+  document.querySelector('#friend-request-count').textContent = friendsState.incoming.length ? `(${friendsState.incoming.length})` : '';
+  friendsState.incoming.forEach(({ id, user }) => {
+    const row = document.createElement('div'); row.className = 'friend-request-row';
+    const requestAvatar = document.createElement('span'); requestAvatar.className = 'avatar mini';
+    setImagePreview(requestAvatar, user.avatar, (user.displayName || '?').slice(0, 1).toUpperCase());
+    const description = document.createElement('span'); description.className = 'dm-contact-copy';
+    const name = document.createElement('strong'); name.textContent = user.displayName;
+    const handle = document.createElement('small'); handle.textContent = `@${user.username}#${user.tag}`;
+    const actions = document.createElement('span'); actions.className = 'friend-request-actions';
+    const accept = document.createElement('button'); accept.type = 'button'; accept.textContent = '✓'; accept.title = 'Aceitar';
+    accept.addEventListener('click', () => respondFriendRequest(id, true));
+    const reject = document.createElement('button'); reject.type = 'button'; reject.textContent = '×'; reject.title = 'Recusar';
+    reject.addEventListener('click', () => respondFriendRequest(id, false));
+    description.append(name, handle); actions.append(accept, reject); row.append(requestAvatar, description, actions); requests.append(row);
+  });
+  friendsState.outgoing.forEach(({ user }) => {
+    const row = document.createElement('div'); row.className = 'friend-pending';
+    row.textContent = `${user.displayName} · pedido enviado`;
+    requests.append(row);
+  });
+}
+async function refreshFriends() {
+  if (!currentAccount) { friendsState = { friends: [], incoming: [], outgoing: [] }; renderDmList(); return; }
+  try { friendsState = await accountRequest('/friends'); renderDmList(); }
+  catch (error) { showToast(accountErrorMessage(error)); }
+}
+async function respondFriendRequest(requestId, accept) {
+  try { await accountRequest('/friends/respond', { method: 'POST', body: JSON.stringify({ requestId, accept }) }); await refreshFriends(); }
+  catch (error) { showToast(accountErrorMessage(error)); }
+}
+async function refreshDirectConversation() {
+  if (!activeDmUser || currentView !== 'dm') return;
+  if (activeDmUser.isTestBot) {
+    const records = localMessages[activeConversationKey] || [];
+    const signature = records.map((message) => `${message.createdAt}:${message.text}`).join('|');
+    if (signature === dmMessageSignature) return;
+    const wasAtBottom = messageScroll.scrollHeight - messageScroll.scrollTop - messageScroll.clientHeight < 80;
+    const previousScrollTop = messageScroll.scrollTop;
+    renderMessages(`@${activeDmUser.username}#BOT`, `Conversa de teste com ${activeDmUser.displayName}.`);
+    if (!wasAtBottom) messageScroll.scrollTop = previousScrollTop;
+    dmMessageSignature = signature;
+    return;
+  }
+  try {
+    const { messages } = await accountRequest(`/dms?with=${encodeURIComponent(activeDmUser.id)}`);
+    const signature = messages.map((message) => `${message.id}:${message.text}`).join('|');
+    if (signature === dmMessageSignature) return;
+    const wasAtBottom = messageScroll.scrollHeight - messageScroll.scrollTop - messageScroll.clientHeight < 80;
+    const previousScrollTop = messageScroll.scrollTop;
+    const records = messages.map((message) => ({
+      sender: message.sender?.displayName || '?', avatar: message.sender?.avatar || '', userId: message.fromId, isMe: message.fromId === currentAccount?.id,
+      text: message.text, createdAt: message.createdAt, time: displayTime(message.createdAt),
+    }));
+    localMessages[activeConversationKey] = records;
+    renderMessages(`@${activeDmUser.username}#${activeDmUser.tag}`, `Conversa direta com ${activeDmUser.displayName}.`);
+    if (!wasAtBottom) messageScroll.scrollTop = previousScrollTop;
+    dmMessageSignature = signature;
+  } catch (error) { showToast(accountErrorMessage(error)); }
+}
+function openDirectConversation(friend) {
+  if (!currentAccount && !friend.isTestBot) { document.querySelector('#account-dialog').showModal(); return; }
+  activeDmUser = friend; activeConversationKey = friend.isTestBot ? `testbot:${friend.botId}` : `dm:${friend.id}`; dmMessageSignature = '';
+  clearInterval(dmRefreshTimer);
+  document.querySelector('#composer-wrap').hidden = false;
+  document.querySelector('#message-input').placeholder = `Mensagem para @${friend.username}`;
+  updateConversationHeader(friend.displayName, `@${friend.username}#${friend.tag}`, '');
+  renderDmList();
+  renderMessages(`@${friend.username}#${friend.tag}`, `Conversa direta com ${friend.displayName}.`);
+  if (friend.isTestBot) dmMessageSignature = (localMessages[activeConversationKey] || []).map((message) => `${message.createdAt}:${message.text}`).join('|');
+  else refreshDirectConversation();
+  dmRefreshTimer = window.setInterval(refreshDirectConversation, 2500);
+}
+function openDirectMessages() {
+  currentView = 'dm'; currentCommunityId = null; activeConversationKey = null; activeDmUser = null;
+  voiceCallViewActive = false; document.querySelector('#voice-call-view').hidden = true; messageScroll.hidden = false;
+  clearInterval(dmRefreshTimer);
+  document.querySelector('.app-shell').classList.add('dm-mode');
+  document.querySelector('#dm-sidebar').hidden = false;
+  document.querySelector('#community-header').hidden = true;
+  document.querySelector('#community-sidebar-empty').hidden = true;
+  document.querySelector('#text-channel-heading').hidden = true;
+  document.querySelector('#voice-heading').hidden = true;
+  document.querySelector('#voice-channel-list').hidden = true;
+  document.querySelector('#voice-invite-open').hidden = true;
+  document.querySelector('#composer-wrap').hidden = true;
+  document.querySelector('#member-group').hidden = true;
+  document.querySelector('#voice-widget').hidden = true;
+  document.querySelector('#open-dms').classList.add('selected');
+  document.querySelector('#members-title-text').textContent = 'VOXEN';
+  renderCommunityRail(); renderDmList();
+  updateConversationHeader('Mensagens diretas', '', '');
+  document.querySelector('#composer-wrap').hidden = true;
+  const hasTestBots = testBotState.dms.length > 0;
+  renderMessages(currentAccount || hasTestBots ? 'Suas mensagens' : 'Entre no VOXEN',
+    currentAccount ? 'Escolha um amigo para abrir uma conversa.' : hasTestBots ? 'Bots locais estão disponíveis para testar as PVs.' : 'Entre ou crie uma conta para adicionar amigos por @ ou #.');
+  clearInterval(friendsRefreshTimer);
+  if (currentAccount) { refreshFriends(); friendsRefreshTimer = window.setInterval(refreshFriends, 6000); }
+}
+const testBotDialog = document.querySelector('#test-bot-dialog');
+const testBotChoice = document.querySelector('#test-bot-choice');
+const testBotDestination = document.querySelector('#test-bot-destination');
+const testBotAddButton = document.querySelector('#test-bot-add');
+const testBotNote = document.querySelector('#test-bot-note');
+function canManageTestBots() { return String(currentAccount?.tag ?? '') === '0'; }
+function updateTestBotAccess() {
+  const button = document.querySelector('#test-bot-add-open');
+  if (button) button.hidden = !canManageTestBots();
+  if (!canManageTestBots() && testBotDialog.open) testBotDialog.close();
+}
+function requireTestBotAccess() {
+  if (canManageTestBots()) return true;
+  showToast(currentAccount ? 'Só a conta criadora #0 pode adicionar bots de teste.' : 'Entre na conta criadora #0 para adicionar bots de teste.');
+  return false;
+}
+function testBotDestinations() {
+  const options = [{ value: 'pv', label: 'PV de teste' }];
+  const community = communities.find((item) => item.id === currentCommunityId);
+  if (community && currentView === 'community') options.push({ value: `server:${community.id}`, label: `Servidor: ${community.name}` });
+  const voiceChannel = getActiveVoiceChannel();
+  if (voiceRoom.joined && voiceChannel) options.push({ value: 'call', label: `Chamada: ${voiceChannel.name}` });
+  return options;
+}
+function testBotIdsInDestination(destination) {
+  if (destination === 'pv') return testBotState.dms;
+  if (destination.startsWith('server:')) return testBotState.communities[destination.slice('server:'.length)] ?? [];
+  if (destination === 'call') return [...testBotVoiceManager.sessions.keys()];
+  return [];
+}
+function refreshTestBotChoice() {
+  const destination = testBotDestination.value;
+  const alreadyAdded = new Set(testBotIdsInDestination(destination));
+  testBotChoice.replaceChildren(...TEST_BOTS.filter((bot) => !alreadyAdded.has(bot.id)).map((bot) => new Option(bot.name, bot.id)));
+  const available = testBotChoice.options.length > 0;
+  testBotChoice.disabled = !available;
+  testBotAddButton.disabled = !available;
+  testBotNote.textContent = available
+    ? 'No PV e nos canais de texto, o bot responde “oi para recebeu”. Na chamada, detecta sua voz, se muta e se desmuta após 1 s de silêncio.'
+    : 'Você já adicionou todos os bots disponíveis neste destino.';
+}
+function openTestBotDialog() {
+  if (!requireTestBotAccess()) return;
+  const options = testBotDestinations();
+  testBotDestination.replaceChildren(...options.map((option) => new Option(option.label, option.value)));
+  const preferred = voiceCallViewActive && options.some((option) => option.value === 'call')
+    ? 'call'
+    : currentView === 'community' && options.some((option) => option.value.startsWith('server:'))
+      ? options.find((option) => option.value.startsWith('server:')).value
+      : 'pv';
+  testBotDestination.value = preferred;
+  refreshTestBotChoice();
+  testBotDialog.showModal();
+}
+function openTestBotConversation(bot) {
+  if (!requireTestBotAccess()) return;
+  if (!testBotState.dms.includes(bot.id)) {
+    testBotState.dms.push(bot.id);
+    saveTestBotState();
+  }
+  const friend = getTestBotFriend(bot);
+  openDirectMessages();
+  renderDmList();
+  openDirectConversation(friend);
+}
+document.querySelector('#test-bot-add-open').addEventListener('click', openTestBotDialog);
+testBotDestination.addEventListener('change', refreshTestBotChoice);
+testBotAddButton.addEventListener('click', async () => {
+  if (!requireTestBotAccess()) return;
+  const bot = testBotById(testBotChoice.value);
+  const destination = testBotDestination.value;
+  if (!bot) return;
+  testBotAddButton.disabled = true;
+  try {
+    if (destination === 'pv') {
+      if (!testBotState.dms.includes(bot.id)) testBotState.dms.push(bot.id);
+      saveTestBotState();
+      testBotDialog.close();
+      openDirectMessages();
+      renderDmList();
+      openDirectConversation(getTestBotFriend(bot));
+      showToast(`${bot.name} adicionado às PVs de teste.`);
+    } else if (destination.startsWith('server:')) {
+      const communityId = destination.slice('server:'.length);
+      testBotState.communities[communityId] ||= [];
+      if (!testBotState.communities[communityId].includes(bot.id)) testBotState.communities[communityId].push(bot.id);
+      saveTestBotState();
+      if (currentCommunityId === communityId) renderMembers();
+      testBotDialog.close();
+      showToast(`${bot.name} adicionado ao servidor de teste.`);
+    } else if (destination === 'call') {
+      const channel = getActiveVoiceChannel();
+      if (!voiceRoom.joined || !channel) throw new Error('Entre em uma chamada antes de adicionar um bot.');
+      testBotVoiceManager.add(bot);
+      testBotDialog.close();
+      showToast(`${bot.name} entrou na chamada.`);
+    }
+  } catch (error) {
+    showToast(error.message || 'Não foi possível adicionar o bot.');
+  } finally {
+    testBotAddButton.disabled = false;
+    refreshTestBotChoice();
+  }
+});
+document.querySelector('#open-dms').addEventListener('click', openDirectMessages);
+document.querySelector('#add-friend-open').addEventListener('click', () => {
+  if (!currentAccount) { document.querySelector('#account-dialog').showModal(); return; }
+  document.querySelector('#friend-query').value = ''; document.querySelector('#add-friend-dialog').showModal(); document.querySelector('#friend-query').focus();
+});
+document.querySelector('#send-friend-request').addEventListener('click', async () => {
+  const query = document.querySelector('#friend-query').value.trim();
+  try {
+    const result = await accountRequest('/friends/request', { method: 'POST', body: JSON.stringify({ query }) });
+    document.querySelector('#add-friend-dialog').close(); await refreshFriends();
+    showToast(result.accepted ? `Agora você e @${result.user.username}#${result.user.tag} são amigos.` : `Pedido enviado para @${result.user.username}#${result.user.tag}.`);
+  } catch (error) { showToast(accountErrorMessage(error)); }
+});
+document.querySelector('#server-list').addEventListener('click', (event) => {
+  const button = event.target.closest('.server-icon'); if (button) openCommunity(button.dataset.community);
+});
+const serverContextMenu = document.querySelector('#server-context-menu');
+let serverContextCommunityId = null;
+document.querySelector('#server-list').addEventListener('contextmenu', (event) => {
+  const button = event.target.closest('.server-icon');
+  if (!button) return;
+  event.preventDefault();
+  serverContextCommunityId = button.dataset.community;
+  serverContextMenu.hidden = false;
+  const rect = serverContextMenu.getBoundingClientRect();
+  serverContextMenu.style.left = `${Math.max(8, Math.min(event.clientX, window.innerWidth - rect.width - 8))}px`;
+  serverContextMenu.style.top = `${Math.max(8, Math.min(event.clientY, window.innerHeight - rect.height - 8))}px`;
+});
+function closeServerContextMenu() { serverContextMenu.hidden = true; }
+document.addEventListener('pointerdown', (event) => {
+  if (!serverContextMenu.hidden && !serverContextMenu.contains(event.target)) closeServerContextMenu();
+});
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeServerContextMenu(); });
+document.querySelector('#channel-list').addEventListener('click', (event) => {
+  const button = event.target.closest('.channel'); if (button) selectChannel(button.dataset.channel);
+});
+document.querySelector('#voice-channel-list').addEventListener('click', (event) => {
+  const action = event.target.closest('[data-voice-action]');
+  if (action) {
+    const channel = communities.find((item) => item.id === currentCommunityId)?.voiceChannels.find((item) => item.id === action.dataset.voiceChannel);
+    if (action.dataset.voiceAction === 'rename' && channel) showVoiceChannelDialog(channel);
+    if (action.dataset.voiceAction === 'delete' && channel) deleteVoiceChannel(channel);
+    return;
+  }
+  const button = event.target.closest('.voice-channel');
+  if (button) openVoiceChannel(communities.find((item) => item.id === currentCommunityId)?.voiceChannels.find((item) => item.id === button.dataset.voiceChannel));
+});
+document.querySelector('#widget-join').addEventListener('click', () => openVoiceChannel(getSelectedVoiceChannel()));
+document.querySelector('#voice-call-join').addEventListener('click', () => handleVoiceJoinAction(getSelectedVoiceChannel()));
+document.querySelector('#voice-call-cancel').addEventListener('click', () => voiceRoom.cancelJoin());
+document.querySelector('#voice-call-mute').addEventListener('click', toggleMicrophone);
+document.querySelector('#voice-call-screen-share').addEventListener('click', toggleScreenShare);
+const screenShareSettingsDialog = document.querySelector('#screen-share-settings-dialog');
+const screenShareResolutionSelect = document.querySelector('#screen-share-resolution');
+const screenShareFpsSelect = document.querySelector('#screen-share-fps');
+const screenShareCustomFields = document.querySelector('#screen-share-custom');
+function syncScreenShareSettingsForm() {
+  const mode = document.querySelector('input[name="screen-share-mode"]:checked')?.value ?? 'auto';
+  const customize = mode === 'custom';
+  screenShareCustomFields.classList.toggle('disabled', !customize);
+  screenShareResolutionSelect.disabled = !customize;
+  screenShareFpsSelect.disabled = !customize;
+}
+function openScreenShareSettings() {
+  document.querySelector(`input[name="screen-share-mode"][value="${screenSharePreferences.mode}"]`).checked = true;
+  screenShareResolutionSelect.value = `${screenSharePreferences.width}x${screenSharePreferences.height}`;
+  screenShareFpsSelect.value = String(screenSharePreferences.fps);
+  syncScreenShareSettingsForm();
+  screenShareSettingsDialog.showModal();
+}
+document.querySelectorAll('input[name="screen-share-mode"]').forEach((radio) => radio.addEventListener('change', syncScreenShareSettingsForm));
+document.querySelector('#cancel-screen-share-settings').addEventListener('click', () => screenShareSettingsDialog.close());
+document.querySelector('#save-screen-share-settings').addEventListener('click', async () => {
+  const mode = document.querySelector('input[name="screen-share-mode"]:checked')?.value ?? 'auto';
+  const [width, height] = screenShareResolutionSelect.value.split('x').map(Number);
+  const nextPreferences = {
+    mode: mode === 'custom' ? 'custom' : 'auto',
+    width: [1280, 1920, 2560].includes(width) ? width : 1920,
+    height: [720, 1080, 1440].includes(height) ? height : 1080,
+    fps: [30, 45, 60].includes(Number(screenShareFpsSelect.value)) ? Number(screenShareFpsSelect.value) : 60,
+  };
+  const captureUpdated = await voiceRoom.updateScreenSharePreferences(nextPreferences);
+  screenSharePreferences = nextPreferences;
+  localStorage.setItem(SCREEN_SHARE_STORAGE_KEY, JSON.stringify({
+    mode: screenSharePreferences.mode,
+    resolution: `${screenSharePreferences.width}x${screenSharePreferences.height}`,
+    fps: screenSharePreferences.fps,
+  }));
+  screenShareSettingsDialog.close();
+  const modeLabel = screenSharePreferences.mode === 'auto' ? 'Automático' : `${screenSharePreferences.width}×${screenSharePreferences.height} · ${screenSharePreferences.fps} FPS`;
+  showToast(captureUpdated ? `${modeLabel} salvo e aplicado.` : `${modeLabel} salvo; algumas mudanças valem no próximo compartilhamento.`);
+});
+document.querySelector('#voice-call-leave').addEventListener('click', leaveVoiceCall);
+document.querySelector('#voice-call-audio').addEventListener('click', () => document.querySelector('#audio-settings-open').click());
+const voiceChannelDialog = document.querySelector('#voice-channel-dialog');
+const voiceChannelNameInput = document.querySelector('#voice-channel-name-input');
+function showVoiceChannelDialog(channel = null) {
+  editingVoiceChannelId = channel?.id || null;
+  voiceChannelNameInput.value = channel?.name || '';
+  document.querySelector('#voice-channel-dialog-eyebrow').textContent = channel ? 'PERSONALIZAR CANAL DE VOZ' : 'NOVO CANAL DE VOZ';
+  document.querySelector('#voice-channel-dialog-title').textContent = channel ? 'Renomear canal de voz' : 'Criar canal de voz';
+  document.querySelector('#save-voice-channel').textContent = channel ? 'Salvar alterações' : 'Criar canal';
+  voiceChannelDialog.showModal(); voiceChannelNameInput.focus();
+}
+function saveVoiceChannel() {
+  const community = communities.find((item) => item.id === currentCommunityId);
+  const name = voiceChannelNameInput.value.trim().toLocaleLowerCase().replace(/\s+/g, '-').replace(/[^\p{L}\p{N}_-]/gu, '');
+  if (!community) return;
+  if (!name) { voiceChannelNameInput.focus(); showToast('Digite um nome válido para o canal.'); return; }
+  const duplicate = community.voiceChannels.some((channel) => channel.name === name && channel.id !== editingVoiceChannelId);
+  if (duplicate) { voiceChannelNameInput.focus(); showToast('Esse canal de voz já existe.'); return; }
+  const channel = community.voiceChannels.find((item) => item.id === editingVoiceChannelId);
+  if (channel) channel.name = name;
+  else community.voiceChannels.push({ id: `voice-${crypto.randomUUID()}`, name, inviteCode: createInviteCode() });
+  saveCommunities(); voiceChannelDialog.close(); renderVoiceChannels();
+}
+function deleteVoiceChannel(channel) {
+  const community = communities.find((item) => item.id === currentCommunityId);
+  if (!community) return;
+  const wasCallView = voiceCallViewActive;
+  if (voiceRoom.joined && activeVoiceCommunityId === community.id && activeVoiceChannelId === channel.id) leaveVoiceCall();
+  else if (voiceRoom.joining && activeVoiceCommunityId === community.id && activeVoiceChannelId === channel.id) voiceRoom.cancelJoin();
+  community.voiceChannels = community.voiceChannels.filter((item) => item.id !== channel.id);
+  if (activeVoiceCommunityId === community.id && activeVoiceChannelId === channel.id) activeVoiceChannelId = null;
+  if (selectedVoiceChannelId === channel.id) selectedVoiceChannelId = community.voiceChannels[0]?.id || null;
+  voiceCallViewActive = false;
+  document.querySelector('#voice-call-view').hidden = true; messageScroll.hidden = false;
+  saveCommunities(); renderVoiceChannels();
+  if (wasCallView && community.channels.length) selectChannel(community.channels[0], false);
+}
+document.querySelector('#add-voice-channel').addEventListener('click', () => showVoiceChannelDialog());
+document.querySelector('#save-voice-channel').addEventListener('click', saveVoiceChannel);
+voiceChannelNameInput.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); saveVoiceChannel(); } });
+const communityDialog = document.querySelector('#community-dialog');
+const communityNameInput = document.querySelector('#community-name-input');
+const communityImageInput = document.querySelector('#community-image-input');
+let editingCommunityId = null;
+let communityIconDraft = '';
+function previewCommunityImage() {
+  const fallback = communityNameInput.value.trim()[0]?.toUpperCase() || '?';
+  setImagePreview(document.querySelector('#community-image-preview'), communityIconDraft, fallback);
+}
+function showCommunityDialog(communityId = null) {
+  editingCommunityId = communityId;
+  const community = communities.find((item) => item.id === communityId);
+  communityNameInput.value = community?.name || '';
+  communityIconDraft = community?.icon || '';
+  communityImageInput.value = '';
+  document.querySelector('#community-dialog-eyebrow').textContent = community ? 'PERSONALIZAR COMUNIDADE' : 'NOVA COMUNIDADE';
+  document.querySelector('#community-dialog-title').textContent = community ? 'Editar comunidade' : 'Criar comunidade';
+  document.querySelector('#save-community').textContent = community ? 'Salvar alterações' : 'Criar comunidade';
+  previewCommunityImage();
+  communityDialog.showModal(); communityNameInput.focus();
+}
+const communityConfigDialog = document.querySelector('#community-config-dialog');
+let configuringCommunityId = null;
+let pendingDeleteCommunityId = null;
+function showCommunityConfig(communityId) {
+  const community = communities.find((item) => item.id === communityId);
+  if (!community) return;
+  configuringCommunityId = communityId;
+  if (currentCommunityId !== communityId) openCommunity(communityId);
+  document.querySelector('#community-config-title').textContent = `Configurar ${community.name}`;
+  document.querySelector('#community-config-summary').textContent = `${community.channels.length} ${community.channels.length === 1 ? 'canal de texto' : 'canais de texto'} · ${community.voiceChannels.length} ${community.voiceChannels.length === 1 ? 'canal de voz' : 'canais de voz'}.`;
+  communityConfigDialog.showModal();
+}
+function showDeleteCommunity(communityId) {
+  const community = communities.find((item) => item.id === communityId);
+  if (!community) return;
+  pendingDeleteCommunityId = communityId;
+  document.querySelector('#delete-community-title').textContent = `Excluir ${community.name}?`;
+  document.querySelector('#delete-community-description').textContent = 'A comunidade e o histórico local dos canais dela serão removidos deste PC.';
+  document.querySelector('#delete-community-dialog').showModal();
+}
+document.querySelector('#server-context-menu').addEventListener('click', (event) => {
+  const action = event.target.closest('[data-server-action]')?.dataset.serverAction;
+  const communityId = serverContextCommunityId;
+  closeServerContextMenu();
+  if (!communityId) return;
+  if (action === 'edit') showCommunityDialog(communityId);
+  else if (action === 'configure') showCommunityConfig(communityId);
+  else if (action === 'delete') showDeleteCommunity(communityId);
+});
+document.querySelector('#config-edit-community').addEventListener('click', () => {
+  communityConfigDialog.close(); showCommunityDialog(configuringCommunityId);
+});
+document.querySelector('#config-add-text-channel').addEventListener('click', () => {
+  communityConfigDialog.close();
+  if (currentCommunityId !== configuringCommunityId) openCommunity(configuringCommunityId);
+  channelNameInput.value = ''; createChannelDialog.showModal(); channelNameInput.focus();
+});
+document.querySelector('#config-add-voice-channel').addEventListener('click', () => {
+  communityConfigDialog.close();
+  if (currentCommunityId !== configuringCommunityId) openCommunity(configuringCommunityId);
+  showVoiceChannelDialog();
+});
+document.querySelector('#config-voice-invite').addEventListener('click', () => {
+  communityConfigDialog.close();
+  if (currentCommunityId !== configuringCommunityId) openCommunity(configuringCommunityId);
+  document.querySelector('#voice-invite-open').click();
+});
+document.querySelector('#cancel-delete-community').addEventListener('click', () => document.querySelector('#delete-community-dialog').close());
+document.querySelector('#confirm-delete-community').addEventListener('click', () => {
+  const community = communities.find((item) => item.id === pendingDeleteCommunityId);
+  if (!community) return;
+  if ((voiceRoom.joined || voiceRoom.joining) && activeVoiceCommunityId === community.id) {
+    if (voiceRoom.joining) voiceRoom.cancelJoin(); else voiceRoom.leave();
+  }
+  communities = communities.filter((item) => item.id !== community.id);
+  delete testBotState.communities[community.id];
+  Object.keys(localMessages).filter((key) => key.startsWith(`community:${community.id}:`)).forEach((key) => delete localMessages[key]);
+  saveCommunities(); saveLocalMessages(); saveTestBotState(); renderCommunityRail();
+  document.querySelector('#delete-community-dialog').close(); pendingDeleteCommunityId = null;
+  if (currentCommunityId === community.id) {
+    if (communities.length) openCommunity(communities[0].id);
+    else showHome();
+  }
+});
+document.querySelector('#add-server').addEventListener('click', () => showCommunityDialog());
+document.querySelector('#community-settings-open').addEventListener('click', () => showCommunityConfig(currentCommunityId));
+communityNameInput.addEventListener('input', previewCommunityImage);
+communityImageInput.addEventListener('change', async () => {
+  try { communityIconDraft = await readImageFile(communityImageInput.files?.[0]); previewCommunityImage(); }
+  catch (error) { communityImageInput.value = ''; showToast(error.message); }
+});
+document.querySelector('#clear-community-image').addEventListener('click', () => {
+  communityIconDraft = ''; communityImageInput.value = ''; previewCommunityImage();
+});
+function saveCommunity() {
+  const name = communityNameInput.value.trim().replace(/\s+/g, ' ');
+  if (!name) { communityNameInput.focus(); showToast('Digite um nome para a comunidade.'); return; }
+  let community = communities.find((item) => item.id === editingCommunityId);
+  if (!community) {
+    community = { id: `community-${crypto.randomUUID()}`, name, channels: ['geral'], voiceChannels: [{ id: `voice-${crypto.randomUUID()}`, name: 'Voz', inviteCode: createInviteCode() }], icon: '', nicknames: {} };
+    communities.push(community);
+  }
+  community.name = name; community.icon = communityIconDraft;
+  const selectedChannel = document.querySelector('.channel.active')?.dataset.channel || 'geral';
+  saveCommunities(); communityDialog.close();
+  openCommunity(community.id, community.channels.includes(selectedChannel) ? selectedChannel : 'geral');
+}
+document.querySelector('#save-community').addEventListener('click', saveCommunity);
+communityNameInput.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); saveCommunity(); } });
+const createChannelDialog = document.querySelector('#create-channel-dialog');
+const channelNameInput = document.querySelector('#channel-name-input');
+document.querySelector('#add-channel').addEventListener('click', () => {
+  if (!currentCommunityId) return;
+  channelNameInput.value = ''; createChannelDialog.showModal(); channelNameInput.focus();
+});
+function createChannel() {
+  const community = communities.find((item) => item.id === currentCommunityId);
+  const name = channelNameInput.value.trim().toLocaleLowerCase().replace(/\s+/g, '-').replace(/[^\p{L}\p{N}_-]/gu, '');
+  if (!community) return;
+  if (!name) { channelNameInput.focus(); showToast('Digite um nome válido para o canal.'); return; }
+  if (community.channels.includes(name)) { channelNameInput.focus(); showToast('Esse canal já existe.'); return; }
+  community.channels.push(name); saveCommunities(); createChannelDialog.close(); renderChannels(); selectChannel(name, false);
+}
+document.querySelector('#create-channel-confirm').addEventListener('click', createChannel);
+channelNameInput.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); createChannel(); } });
+
+const profileDialog = document.querySelector('#settings-dialog');
+const profileImageInput = document.querySelector('#profile-image-input');
+const profileBannerInput = document.querySelector('#profile-banner-input');
+const profileBannerEffectInput = document.querySelector('#profile-banner-effect');
+let profileAvatarDraft = currentProfile.avatar;
+let profileAvatarCropDraft = normalizeCrop(currentProfile.avatarCrop);
+let profileBannerCropDraft = normalizeCrop(currentProfile.bannerCrop);
+let profileFieldsLoaded = false;
+function selectSettingsTab(tabName) {
+  const audioSelected = tabName === 'audio';
+  document.querySelector('#settings-audio-tab').classList.toggle('active', audioSelected);
+  document.querySelector('#settings-audio-tab').setAttribute('aria-selected', String(audioSelected));
+  document.querySelector('#settings-profile-tab').classList.toggle('active', !audioSelected);
+  document.querySelector('#settings-profile-tab').setAttribute('aria-selected', String(!audioSelected));
+  document.querySelector('#settings-audio-panel').hidden = !audioSelected;
+  document.querySelector('#settings-profile-panel').hidden = audioSelected;
+  if (!audioSelected && !profileFieldsLoaded) populateProfileFields();
+  if (!audioSelected && (micTestPending || micTestStream)) stopMicrophoneTest();
+}
+function populateProfileFields() {
+  document.querySelector('#profile-display-input').value = currentProfile.displayName;
+  document.querySelector('#profile-username-input').value = currentProfile.username;
+  document.querySelector('#profile-birthdate-input').value = currentProfile.birthDate;
+  document.querySelector('#profile-bio-input').value = currentProfile.bio;
+  const now = new Date();
+  document.querySelector('#profile-birthdate-input').max = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  document.querySelector('#server-nickname-field').hidden = !currentCommunityId;
+  document.querySelector('#server-nickname-input').value = communities.find((item) => item.id === currentCommunityId)?.nicknames?.[currentProfile.username] || '';
+  profileAvatarDraft = currentProfile.avatar; profileImageInput.value = '';
+  profileAvatarCropDraft = normalizeCrop(currentProfile.avatarCrop);
+  profileBannerCropDraft = normalizeCrop(currentProfile.bannerCrop);
+  profileBannerEffectInput.value = normalizeBannerEffect(currentProfile.bannerEffect);
+  setCropControls('profile-avatar', profileAvatarCropDraft);
+  setCropControls('profile-banner', profileBannerCropDraft);
+  setImagePreview(document.querySelector('#profile-image-preview'), profileAvatarDraft, currentProfile.displayName[0].toUpperCase(), profileAvatarCropDraft);
+  profileBannerInput.value = '';
+  profileBannerRemoved = false; profileBannerDraftBlob = null;
+  if (profileBannerDraftUrl) URL.revokeObjectURL(profileBannerDraftUrl);
+  profileBannerDraftUrl = '';
+  renderProfileBannerPreview();
+  profileFieldsLoaded = true;
+}
+function setCropControls(prefix, crop) {
+  for (const key of ['zoom', 'x', 'y']) {
+    const value = crop[key];
+    document.querySelector(`#${prefix}-${key}`).value = String(value);
+    document.querySelector(`#${prefix}-${key}-value`).value = `${value}%`;
+    document.querySelector(`#${prefix}-${key}-value`).textContent = `${value}%`;
+  }
+}
+function renderProfileBannerPreview() {
+  const url = profileBannerRemoved ? '' : profileBannerDraftUrl || profileBannerUrl;
+  const type = profileBannerDraftBlob && (profileBannerDraftBlob.type.startsWith('video/') || /\.(mp4|webm)$/i.test(profileBannerDraftBlob.name))
+    ? 'video' : profileBannerDraftBlob ? 'image' : currentProfile.bannerType;
+  const effect = document.querySelector('#profile-banner-effect').value;
+  setBannerPreview(document.querySelector('#profile-banner-preview'), url, type, profileBannerCropDraft, effect);
+}
+for (const [prefix, key] of [['profile-avatar', 'avatar'], ['profile-banner', 'banner']]) {
+  for (const field of ['zoom', 'x', 'y']) {
+    document.querySelector(`#${prefix}-${field}`).addEventListener('input', (event) => {
+      const next = { ...(key === 'avatar' ? profileAvatarCropDraft : profileBannerCropDraft), [field]: Number(event.currentTarget.value) };
+      if (key === 'avatar') {
+        profileAvatarCropDraft = next;
+        setImagePreview(document.querySelector('#profile-image-preview'), profileAvatarDraft, currentProfile.displayName[0].toUpperCase(), profileAvatarCropDraft);
+      } else {
+        profileBannerCropDraft = next;
+        renderProfileBannerPreview();
+      }
+      document.querySelector(`#${prefix}-${field}-value`).value = `${next[field]}%`;
+      document.querySelector(`#${prefix}-${field}-value`).textContent = `${next[field]}%`;
+    });
+  }
+}
+document.querySelector('#settings-audio-tab').addEventListener('click', () => selectSettingsTab('audio'));
+document.querySelector('#settings-profile-tab').addEventListener('click', () => selectSettingsTab('profile'));
+profileBannerEffectInput.addEventListener('change', renderProfileBannerPreview);
+profileImageInput.addEventListener('change', async () => {
+  try {
+    profileAvatarDraft = await readImageFile(profileImageInput.files?.[0]);
+    setImagePreview(document.querySelector('#profile-image-preview'), profileAvatarDraft, currentProfile.displayName[0].toUpperCase(), profileAvatarCropDraft);
+  } catch (error) { profileImageInput.value = ''; showToast(error.message); }
+});
+document.querySelector('#clear-profile-image').addEventListener('click', () => {
+  profileAvatarDraft = ''; profileImageInput.value = '';
+  setImagePreview(document.querySelector('#profile-image-preview'), '', currentProfile.displayName[0].toUpperCase(), profileAvatarCropDraft);
+});
+profileBannerInput.addEventListener('change', () => {
+  const file = profileBannerInput.files?.[0];
+  if (!file) return;
+  const isVideo = ['video/mp4', 'video/webm'].includes(file.type) || /\.(mp4|webm)$/i.test(file.name);
+  const isImage = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type) || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+  if (!isVideo && !isImage) { profileBannerInput.value = ''; showToast('Escolha uma imagem, GIF ou vídeo MP4/WebM.'); return; }
+  if (file.size > 40 * 1024 * 1024) { profileBannerInput.value = ''; showToast('O banner precisa ter até 40 MB.'); return; }
+  if (profileBannerDraftUrl) URL.revokeObjectURL(profileBannerDraftUrl);
+  profileBannerDraftBlob = file;
+  profileBannerDraftUrl = URL.createObjectURL(file);
+  profileBannerRemoved = false;
+  renderProfileBannerPreview();
+});
+document.querySelector('#clear-profile-banner').addEventListener('click', () => {
+  profileBannerInput.value = '';
+  if (profileBannerDraftUrl) URL.revokeObjectURL(profileBannerDraftUrl);
+  profileBannerDraftUrl = ''; profileBannerDraftBlob = null; profileBannerRemoved = true;
+  renderProfileBannerPreview();
+});
+document.querySelector('#save-profile').addEventListener('click', async () => {
+  const displayName = document.querySelector('#profile-display-input').value.trim();
+  const username = document.querySelector('#profile-username-input').value.trim().replace(/^@/, '').toLowerCase();
+  const birthDate = document.querySelector('#profile-birthdate-input').value;
+  const bio = document.querySelector('#profile-bio-input').value.trim();
+  const nickname = document.querySelector('#server-nickname-input').value.trim();
+  if (!displayName || displayName.length > 32) { showToast('O apelido precisa ter entre 1 e 32 caracteres.'); return; }
+  if (!/^[a-z0-9_]{3,24}$/.test(username)) { showToast('O @ deve ter de 3 a 24 letras, números ou _.'); return; }
+  const now = new Date();
+  const latestBirthDate = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  if (birthDate && birthDate > latestBirthDate) { showToast('A data de nascimento não pode ser no futuro.'); return; }
+  const previousUsername = currentProfile.username;
+  const oldBannerId = currentProfile.bannerId;
+  const oldBannerUrl = profileBannerUrl;
+  let bannerId = currentProfile.bannerId;
+  let bannerType = currentProfile.bannerType;
+  if (profileBannerDraftBlob) {
+    bannerId = `banner-${crypto.randomUUID()}`;
+    bannerType = profileBannerDraftBlob.type.startsWith('video/') || /\.(mp4|webm)$/i.test(profileBannerDraftBlob.name) ? 'video' : 'image';
+    try { await saveBannerBlob(bannerId, profileBannerDraftBlob); }
+    catch (error) { showToast(error.message); return; }
+  } else if (profileBannerRemoved) {
+    bannerId = '';
+  }
+  let updatedAccount = null;
+  if (currentAccount) {
+    try {
+      ({ user: updatedAccount } = await accountRequest('/me', { method: 'PATCH', body: JSON.stringify({ displayName, username, bio, avatar: profileAvatarDraft }) }));
+    } catch (error) { showToast(accountErrorMessage(error)); return; }
+  }
+  const community = communities.find((item) => item.id === currentCommunityId);
+  currentProfile = {
+    ...currentProfile, displayName, username, birthDate, bio, avatar: profileAvatarDraft,
+    avatarCrop: normalizeCrop(profileAvatarCropDraft), bannerId, bannerType,
+    bannerCrop: normalizeCrop(profileBannerCropDraft), bannerEffect: normalizeBannerEffect(profileBannerEffectInput.value),
+  };
+  if (updatedAccount) { currentAccount = updatedAccount; currentProfile.tag = updatedAccount.tag; currentProfile.email = updatedAccount.email || currentProfile.email; }
+  if (profileBannerDraftUrl && profileBannerDraftBlob) profileBannerUrl = profileBannerDraftUrl;
+  if (profileBannerRemoved) profileBannerUrl = '';
+  profileBannerDraftUrl = ''; profileBannerDraftBlob = null; profileBannerRemoved = false;
+  if (community) {
+    const oldNickname = community.nicknames?.[previousUsername];
+    if (community.nicknames) delete community.nicknames[previousUsername];
+    if (nickname) community.nicknames[username] = nickname;
+    else if (oldNickname) community.nicknames[username] = oldNickname;
+    saveCommunities();
+  }
+  saveProfile(); updateProfileAppearance(); profileFieldsLoaded = false; profileDialog.close();
+  if ((bannerId !== oldBannerId || !bannerId) && oldBannerId) deleteBannerBlob(oldBannerId).catch(() => {});
+  if ((!bannerId || bannerId !== oldBannerId) && oldBannerUrl && oldBannerUrl !== profileBannerUrl) URL.revokeObjectURL(oldBannerUrl);
+  if (voiceRoom.joined) showToast('Perfil salvo. O nome na chamada muda na próxima entrada.');
+  else showToast(currentAccount ? 'Perfil salvo na sua conta neste servidor local.' : 'Perfil salvo neste PC.');
+});
+function showHome() {
+  clearInterval(dmRefreshTimer); clearInterval(friendsRefreshTimer); activeDmUser = null;
+  currentView = 'empty'; currentCommunityId = null; activeConversationKey = null;
+  voiceCallViewActive = false; document.querySelector('#voice-call-view').hidden = true; messageScroll.hidden = false;
+  document.querySelector('.app-shell').classList.remove('dm-mode');
+  document.querySelector('#community-header').hidden = true;
+  document.querySelector('#community-sidebar-empty').hidden = false;
+  document.querySelector('#text-channel-heading').hidden = true;
+  document.querySelector('#voice-heading').hidden = true;
+  document.querySelector('#voice-channel-list').hidden = true;
+  document.querySelector('#voice-invite-open').hidden = true;
+  document.querySelector('#dm-sidebar').hidden = true;
+  document.querySelector('#composer-wrap').hidden = true;
+  document.querySelector('#member-group').hidden = true;
+  document.querySelector('#voice-widget').hidden = true;
+  document.querySelector('#open-dms').classList.remove('selected');
+  document.querySelector('#members-title-text').textContent = 'VOXEN';
+  updateConversationHeader('VOXEN', 'Escolha ou crie uma comunidade', '');
+  renderCommunityRail();
+  renderMessages('Nenhuma comunidade ainda', 'Crie sua comunidade pelo botão + para começar.');
+}
+document.querySelector('#dm-list').replaceChildren();
+if (communities.length) openCommunity(communities[0].id);
+else showHome();
+
+document.querySelector('#disconnect-voice').addEventListener('click', leaveVoiceCall);
+micButton.addEventListener('click', toggleMicrophone);
+
+const audioSettingsDialog = document.querySelector('#settings-dialog');
+const inputDeviceSelect = document.querySelector('#input-device');
+const outputDeviceSelect = document.querySelector('#output-device');
+const audioSettingsNote = document.querySelector('#audio-settings-note');
+const micTestButton = document.querySelector('#mic-test-button');
+const micTestStatus = document.querySelector('#mic-test-status');
+const micLevelFill = document.querySelector('#mic-level-fill');
+const outputSelectionSupported = typeof HTMLMediaElement.prototype.setSinkId === 'function';
+let micTestStream = null;
+let micTestContext = null;
+let micTestFrame = 0;
+let micTestRequest = 0;
+let micTestPending = false;
+let micTestCancelReject = null;
+let hasMicrophonePermission = false;
+
+async function stopMicrophoneTest(message = 'Teste parado; o microfone não está sendo captado.') {
+  micTestRequest += 1;
+  micTestPending = false;
+  micTestCancelReject?.(new DOMException('Teste cancelado.', 'AbortError'));
+  micTestCancelReject = null;
+  if (micTestFrame) cancelAnimationFrame(micTestFrame);
+  micTestFrame = 0;
+  const stream = micTestStream;
+  const context = micTestContext;
+  micTestStream = null;
+  micTestContext = null;
+  stream?.getTracks().forEach((track) => track.stop());
+  micLevelFill.style.width = '0%';
+  micTestButton.textContent = 'Testar microfone';
+  micTestButton.disabled = voiceRoom.joining || (voiceRoom.joined && Boolean(voiceRoom.localStream));
+  micTestStatus.textContent = message;
+  if (context && context.state !== 'closed') await context.close().catch(() => {});
+}
+
+async function startMicrophoneTest() {
+  const requestId = ++micTestRequest;
+  micTestPending = true;
+  micTestButton.disabled = voiceRoom.joined && Boolean(voiceRoom.localStream);
+  micTestButton.textContent = 'Cancelar pedido';
+  let permissionTimeout;
+  let rejectCancellation;
+  const cancellation = new Promise((_, reject) => { rejectCancellation = reject; });
+  micTestCancelReject = rejectCancellation;
+  try {
+    const selectedId = inputDeviceSelect.value;
+    const mediaRequest = navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: { ideal: true },
+        noiseSuppression: { ideal: true },
+        autoGainControl: { ideal: true },
+        channelCount: { ideal: 1 },
+        ...(selectedId && selectedId !== '__none__' ? { deviceId: { exact: selectedId } } : {}),
+      },
+      video: false,
+    }).then((stream) => {
+      if (requestId !== micTestRequest) {
+        stream.getTracks().forEach((track) => track.stop());
+        throw new DOMException('Teste cancelado.', 'AbortError');
+      }
+      return stream;
+    });
+    micTestStream = await Promise.race([
+      mediaRequest,
+      cancellation,
+      new Promise((_, reject) => {
+        permissionTimeout = window.setTimeout(() => {
+          const error = new Error('O pedido de permissão do microfone não respondeu em 15 segundos.');
+          error.name = 'PermissionTimeoutError';
+          reject(error);
+        }, 15000);
+      }),
+    ]);
+    micTestPending = false;
+    if (micTestCancelReject === rejectCancellation) micTestCancelReject = null;
+    if (requestId !== micTestRequest) {
+      micTestStream.getTracks().forEach((track) => track.stop());
+      micTestStream = null;
+      return;
+    }
+    hasMicrophonePermission = true;
+    await refreshAudioDevices();
+    if (requestId !== micTestRequest || !micTestStream) return;
+    const AudioContextClass = window.AudioContext ?? window.webkitAudioContext;
+    if (!AudioContextClass) throw new Error('O teste de nível de áudio não está disponível neste Windows.');
+    micTestContext = new AudioContextClass();
+    if (micTestContext.state !== 'running') await micTestContext.resume();
+    if (requestId !== micTestRequest || !micTestStream) return;
+    const source = micTestContext.createMediaStreamSource(micTestStream);
+    const analyser = micTestContext.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    const samples = new Uint8Array(analyser.fftSize);
+    micTestButton.textContent = 'Parar teste';
+    micTestButton.disabled = false;
+    micTestStatus.textContent = 'Teste ativo: fale para conferir o nível do microfone.';
+    const updateMeter = () => {
+      analyser.getByteTimeDomainData(samples);
+      let sum = 0;
+      for (const sample of samples) {
+        const normalized = (sample - 128) / 128;
+        sum += normalized * normalized;
+      }
+      const level = Math.sqrt(sum / samples.length);
+      micLevelFill.style.width = `${Math.min(100, Math.round(level * 320))}%`;
+      micTestFrame = requestAnimationFrame(updateMeter);
+    };
+    updateMeter();
+  } catch (error) {
+    if (requestId !== micTestRequest) return;
+    const message = error.name === 'NotAllowedError'
+      ? 'Permissão negada. Libere o microfone nas configurações do Windows para testar.'
+      : error.name === 'NotFoundError' || error.name === 'OverconstrainedError'
+        ? 'O microfone escolhido não está disponível. Selecione outro dispositivo.'
+        : error.name === 'PermissionTimeoutError'
+          ? 'A permissão do microfone não respondeu em 15 segundos. Tente novamente ou confira as permissões do Windows.'
+          : error.message || 'Não foi possível iniciar o teste de microfone.';
+    await stopMicrophoneTest(message);
+    showToast(micTestStatus.textContent);
+  } finally {
+    window.clearTimeout(permissionTimeout);
+    if (micTestCancelReject === rejectCancellation) micTestCancelReject = null;
+  }
+}
+async function refreshAudioDevices() {
+  if (!navigator.mediaDevices?.enumerateDevices) {
+    audioSettingsNote.textContent = 'Este ambiente não permite listar dispositivos de áudio.';
+    return;
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    if (devices.some((device) => device.kind === 'audioinput' && device.label)) {
+      hasMicrophonePermission = true;
+    }
+    const fillSelect = (select, kind, preference, defaultLabel, deviceLabel) => {
+      const currentSelection = select.value;
+      const available = devices.filter((device) => device.kind === kind);
+      const systemDefault = available.find((device) => device.deviceId === 'default');
+      const shownDefaultLabel = systemDefault?.label
+        ? `${defaultLabel} — ${systemDefault.label.replace(/^default\s*[-:—]?\s*/i, '')}`
+        : defaultLabel;
+      const namedDevices = available.filter((device) => device.deviceId !== 'default');
+      select.replaceChildren(new Option(shownDefaultLabel, ''));
+      namedDevices.forEach((device, index) => {
+        const label = device.label || `${deviceLabel} ${index + 1}`;
+        select.add(new Option(label, device.deviceId));
+      });
+      if (preference && !namedDevices.some((device) => device.deviceId === preference)) {
+        select.add(new Option('Dispositivo salvo (indisponível)', preference));
+      }
+      select.value = namedDevices.some((device) => device.deviceId === currentSelection)
+        ? currentSelection
+        : preference || '';
+      if (!namedDevices.length && !systemDefault) select.add(new Option(`Nenhum ${deviceLabel.toLowerCase()} encontrado`, '__none__'));
+    };
+    fillSelect(inputDeviceSelect, 'audioinput', audioPreferences.inputDeviceId, 'Padrão do Windows', 'Microfone');
+    fillSelect(outputDeviceSelect, 'audiooutput', audioPreferences.outputDeviceId, 'Padrão do Windows', 'Saída de áudio');
+    outputDeviceSelect.disabled = !outputSelectionSupported;
+    micTestButton.disabled = voiceRoom.joining || (voiceRoom.joined && Boolean(voiceRoom.localStream));
+    const connectionNote = voiceRoom.joining
+      ? 'Salvar durante uma tentativa de entrada cancela essa tentativa; entre novamente para usar as mudanças. '
+      : voiceRoom.joined && voiceRoom.muted && !voiceRoom.localStream
+        ? 'As mudanças de microfone serão usadas quando você ativá-lo; a saída pode ser trocada agora. '
+      : voiceRoom.joined
+        ? 'Trocas de dispositivo são aplicadas durante a chamada. '
+        : '';
+    const deviceNote = !hasMicrophonePermission
+      ? 'Clique em “Testar microfone” e permita o acesso; depois disso a lista pode mostrar os nomes dos dispositivos.'
+      : 'Permissão concedida. Se algum dispositivo não aparecer, confira se o Windows está detectando-o.';
+    audioSettingsNote.textContent = connectionNote + (outputSelectionSupported
+      ? deviceNote
+      : 'O WebView desta versão não permite escolher a saída de áudio; será usada a saída padrão do Windows.');
+  } catch {
+    audioSettingsNote.textContent = 'Não foi possível carregar a lista de dispositivos de áudio.';
+  }
+}
+
+document.querySelector('#audio-settings-open').addEventListener('click', async () => {
+  profileFieldsLoaded = false;
+  selectSettingsTab('audio');
+  if (voiceRoom.joining) {
+    voiceRoom.cancelJoin();
+    showToast('Tentativa de entrada cancelada para ajustar o áudio.');
+  }
+  await refreshAudioDevices();
+  audioSettingsDialog.showModal();
+});
+document.querySelector('#refresh-audio-devices').addEventListener('click', refreshAudioDevices);
+micTestButton.addEventListener('click', () => {
+  if (micTestPending) stopMicrophoneTest('Teste cancelado; o microfone não está sendo captado.');
+  else if (micTestStream) stopMicrophoneTest();
+  else startMicrophoneTest();
+});
+inputDeviceSelect.addEventListener('change', () => {
+  if (micTestStream) stopMicrophoneTest('Dispositivo alterado. Inicie o teste novamente para conferir este microfone.');
+});
+audioSettingsDialog.addEventListener('close', () => stopMicrophoneTest());
+document.querySelector('#save-audio-settings').addEventListener('click', async () => {
+  await stopMicrophoneTest();
+  const cancelledPendingJoin = voiceRoom.joining;
+  if (cancelledPendingJoin) voiceRoom.cancelJoin();
+  const nextPreferences = {
+    inputDeviceId: inputDeviceSelect.value === '__none__' ? '' : inputDeviceSelect.value,
+    outputDeviceId: outputDeviceSelect.value === '__none__' ? '' : outputDeviceSelect.value,
+  };
+  let inputApplied = false;
+  if (voiceRoom.joined) {
+    try {
+      const micNotStarted = voiceRoom.muted && !voiceRoom.localStream;
+      if (nextPreferences.inputDeviceId !== audioPreferences.inputDeviceId && !micNotStarted) {
+        await voiceRoom.setInputDevice(nextPreferences.inputDeviceId);
+        inputApplied = true;
+      }
+      if (nextPreferences.outputDeviceId !== audioPreferences.outputDeviceId) {
+        await voiceRoom.setOutputDevice(nextPreferences.outputDeviceId);
+      }
+    } catch (error) {
+      if (inputApplied) {
+        audioPreferences = { ...audioPreferences, inputDeviceId: nextPreferences.inputDeviceId };
+        localStorage.setItem(AUDIO_STORAGE_KEY, JSON.stringify(audioPreferences));
+      }
+      const message = inputApplied
+        ? 'Microfone atualizado; não foi possível trocar a saída de áudio.'
+        : error.name === 'NotAllowedError'
+        ? 'O Windows não permitiu abrir o microfone escolhido.'
+        : error.name === 'NotFoundError' || error.name === 'OverconstrainedError'
+          ? 'O dispositivo escolhido não está disponível.'
+          : 'Não foi possível aplicar as configurações de áudio.';
+      showToast(message);
+      return;
+    }
+  }
+  audioPreferences = nextPreferences;
+  localStorage.setItem(AUDIO_STORAGE_KEY, JSON.stringify(audioPreferences));
+  audioSettingsDialog.close();
+  showToast(cancelledPendingJoin
+    ? 'Preferências salvas. Entre novamente para aplicar o microfone escolhido.'
+    : voiceRoom.joined
+      ? 'Dispositivos de áudio atualizados.'
+      : 'Preferências de áudio salvas.');
+});
+
+const inviteDialog = document.querySelector('#voice-invite-dialog');
+const inviteCodeInput = document.querySelector('#voice-invite-code');
+const joinCodeInput = document.querySelector('#voice-join-code');
+document.querySelector('#voice-invite-open').addEventListener('click', () => {
+  const channel = getSelectedVoiceChannel();
+  if (!channel) { showToast('Crie um canal de voz antes de gerar um convite.'); return; }
+  inviteCode = channel.inviteCode;
+  inviteCodeInput.value = inviteCode;
+  document.querySelector('#voice-invite-title').textContent = `Convide alguém para ${channel.name}`;
+  joinCodeInput.value = '';
+  joinCodeInput.disabled = voiceRoom.joined || voiceRoom.joining;
+  document.querySelector('#use-voice-invite').disabled = voiceRoom.joined || voiceRoom.joining;
+  inviteDialog.showModal();
+});
+document.querySelector('#copy-voice-invite').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(inviteCode);
+    showToast('Código de convite copiado.');
+  } catch {
+    inviteCodeInput.focus();
+    inviteCodeInput.select();
+    showToast('Não foi possível copiar automaticamente. Selecione e copie o código.');
+  }
+});
+document.querySelector('#use-voice-invite').addEventListener('click', () => {
+  const candidate = joinCodeInput.value.replace(/\s/g, '').toLowerCase();
+  if (!/^[a-f0-9]{32}$/.test(candidate)) {
+    showToast('O código precisa ter 32 caracteres hexadecimais.');
+    joinCodeInput.focus();
+    return;
+  }
+  inviteCode = candidate;
+  localStorage.setItem(INVITE_STORAGE_KEY, inviteCode);
+  const channel = getSelectedVoiceChannel();
+  if (channel) { channel.inviteCode = inviteCode; saveCommunities(); }
+  inviteDialog.close();
+  showToast('Código salvo. Agora entre na sala de voz.');
+});
+
+async function sendMessage() {
+  const input = document.querySelector('#message-input');
+  const value = input.value.trim();
+  if (!value || !activeConversationKey) return;
+  if (currentView === 'dm') {
+    if (!activeDmUser) return;
+    if (activeDmUser.isTestBot) {
+      const key = activeConversationKey;
+      const now = Date.now();
+      appendLocalConversationMessage(key, {
+        sender: currentProfile.displayName, userId: currentAccount?.id || currentProfile.username,
+        isMe: true, text: value, createdAt: now, time: displayTime(now), color: 'self',
+      });
+      input.value = '';
+      scheduleTestBotReplies([activeDmUser.botId], key);
+      return;
+    }
+    if (!currentAccount) return;
+    input.disabled = true;
+    try {
+      await accountRequest('/dms', { method: 'POST', body: JSON.stringify({ to: activeDmUser.id, text: value }) });
+      input.value = ''; await refreshDirectConversation();
+    } catch (error) { showToast(accountErrorMessage(error)); }
+    finally { input.disabled = false; input.focus(); }
+    return;
+  }
+  if (currentView !== 'community') return;
+  const record = { sender: currentProfile.displayName, isMe: true, text: value, createdAt: Date.now(), time: displayTime(Date.now()), color: 'self' };
+  const key = activeConversationKey;
+  appendLocalConversationMessage(key, record);
+  input.value = '';
+  scheduleTestBotReplies(testBotState.communities[currentCommunityId] ?? [], key);
+}
+
+document.querySelector('#send-button').addEventListener('click', sendMessage);
+document.querySelector('#message-input').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') sendMessage();
+});
+
+let accountMode = 'login';
+function setAccountFeedback(message = '') {
+  const feedback = document.querySelector('#account-feedback');
+  feedback.textContent = message;
+  feedback.hidden = !message;
+}
+function selectAccountMode(mode) {
+  accountMode = mode;
+  const registering = mode === 'register';
+  document.querySelector('#account-register-fields').hidden = !registering;
+  document.querySelector('#account-title').textContent = registering ? 'Crie seu perfil VOXEN' : 'Entre na sua conta';
+  document.querySelector('#account-submit').textContent = registering ? 'Criar conta' : 'Entrar';
+  document.querySelector('#account-password-hint').textContent = registering ? '· mínimo de 8 caracteres' : '';
+  document.querySelector('#account-password').autocomplete = registering ? 'new-password' : 'current-password';
+  document.querySelector('#account-login-tab').classList.toggle('active', !registering);
+  document.querySelector('#account-register-tab').classList.toggle('active', registering);
+  setAccountFeedback('');
+}
+document.querySelector('#account-login-tab').addEventListener('click', () => selectAccountMode('login'));
+document.querySelector('#account-register-tab').addEventListener('click', () => selectAccountMode('register'));
+document.querySelector('#account-open').addEventListener('click', () => {
+  selectAccountMode(currentAccount ? 'login' : 'register');
+  document.querySelector('#account-email').value = currentAccount?.email || '';
+  document.querySelector('#account-logout').hidden = !currentAccount;
+  document.querySelector('#account-dialog').showModal();
+});
+document.querySelector('#account-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const email = document.querySelector('#account-email').value.trim();
+  const password = document.querySelector('#account-password').value;
+  const submit = document.querySelector('#account-submit'); submit.disabled = true;
+  setAccountFeedback('');
+  const displayName = document.querySelector('#account-display-name').value.trim();
+  const username = document.querySelector('#account-username').value.trim().replace(/^@/, '').toLowerCase();
+  if (accountMode === 'register' && (!displayName || displayName.length > 32)) {
+    setAccountFeedback('Escolha um nome de exibição de até 32 caracteres.'); submit.disabled = false; return;
+  }
+  if (accountMode === 'register' && !/^[a-z0-9_]{3,24}$/.test(username)) {
+    setAccountFeedback('O @ precisa ter de 3 a 24 letras minúsculas, números ou _.'); submit.disabled = false; return;
+  }
+  if (password.length < 8 || password.length > 128) {
+    setAccountFeedback('A senha precisa ter de 8 a 128 caracteres.'); submit.disabled = false; return;
+  }
+  const payload = accountMode === 'register'
+    ? { email, password, displayName, username, avatar: currentProfile.avatar }
+    : { email, password };
+  try {
+    const data = await accountRequest(accountMode === 'register' ? '/auth/register' : '/auth/login', { method: 'POST', body: JSON.stringify(payload) });
+    await startAccountSession(data);
+  } catch (error) { setAccountFeedback(accountErrorMessage(error)); }
+  finally { submit.disabled = false; }
+});
+document.querySelector('#continue-guest').addEventListener('click', () => document.querySelector('#account-dialog').close());
+document.querySelector('#account-logout').addEventListener('click', async () => {
+  try { await accountRequest('/auth/logout', { method: 'POST', body: '{}' }); } catch {}
+  localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+  currentAccount = null; profileStorageKey = 'voxen.profile'; currentProfile = loadProfile();
+  updateTestBotAccess();
+  friendsState = { friends: [], incoming: [], outgoing: [] }; activeDmUser = null; clearInterval(dmRefreshTimer); clearInterval(friendsRefreshTimer);
+  updateProfileAppearance(); renderDmList(); document.querySelector('#account-dialog').close();
+  if (currentView === 'dm') openDirectMessages();
+  showToast('Você saiu da conta.');
+});
+restoreAccountSession().catch(() => {});
+
+window.addEventListener('beforeunload', () => {
+  stopMicrophoneTest();
+  voiceRoom.leave();
+});

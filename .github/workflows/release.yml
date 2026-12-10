@@ -1,0 +1,57 @@
+name: Publicar VOXEN para Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Instalar dependências do app
+        run: npm ci
+
+      - name: Preparar configuração assinada do atualizador
+        shell: pwsh
+        run: |
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json -AsHashtable
+          $publicKey = (Get-Content src-tauri/updater-pubkey.txt -Raw).Trim()
+          $config.bundle.createUpdaterArtifacts = $true
+          $config.plugins = @{
+            updater = @{
+              pubkey = $publicKey
+              endpoints = @("https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json")
+              windows = @{ installMode = 'passive' }
+            }
+          }
+          $config | ConvertTo-Json -Depth 100 | Set-Content src-tauri/tauri.release.conf.json -Encoding utf8
+
+      - name: Compilar e publicar instalador e atualização
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'VOXEN ${{ github.ref_name }}'
+          releaseBody: 'Instalador do VOXEN para Windows. Versões instaladas verificam atualizações assinadas ao iniciar.'
+          releaseDraft: false
+          prerelease: false
+          uploadUpdaterJson: true
+          args: --config src-tauri/tauri.release.conf.json
