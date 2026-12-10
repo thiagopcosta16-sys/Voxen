@@ -282,6 +282,11 @@
 .test-bot-dialog{width:min(430px,calc(100vw - 32px))}
 .test-bot-dialog .audio-device-select{margin-bottom:2px}
 .test-bot-dialog .dialog-actions{justify-content:flex-end}
+.admin-tools-open{color:#b69cf1}
+.admin-tools-dialog{width:min(460px,calc(100vw - 32px))}
+.admin-tool-row{display:flex;justify-content:flex-start;margin:0 0 8px}
+.admin-tools-dialog .audio-device-select{margin-bottom:2px}
+.admin-tools-dialog .dialog-actions{justify-content:flex-end}
 .test-bot-member{width:100%;padding:5px 3px;border-radius:7px;background:transparent;text-align:left}
 .test-bot-member:hover{background:#22232a}
 .test-bot-member-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

@@ -48,7 +48,7 @@ function saveAccountStore() {
 function publicUser(user, includeEmail = false, includeBio = false) {
   const result = {
     id: user.id, displayName: user.displayName, username: user.username,
-    tag: user.tag, avatar: user.avatar ?? '',
+    tag: user.tag, avatar: user.avatar ?? '', isCreator: user.id === accountStore.ownerId,
   };
   if (includeEmail) result.email = user.email;
   if (includeBio) result.bio = user.bio ?? '';
@@ -208,6 +208,7 @@ async function handleAccountApi(request, response, url) {
     const password = String(body.password ?? '');
     const user = accountStore.users.find((item) => item.email === email);
     if (!user || !passwordMatches(password, user)) throw apiError(401, 'invalid_credentials');
+    if (user.banned) throw apiError(403, 'account_banned');
     const token = createSession(user);
     await saveAccountStore();
     return sendJson(response, 200, { token, user: publicUser(user, true, true) });
@@ -221,6 +222,36 @@ async function handleAccountApi(request, response, url) {
     return sendJson(response, 200, { ok: true });
   }
   if (!user) throw apiError(401, 'login_required');
+
+  if (path.startsWith('/api/admin/')) {
+    if (user.id !== accountStore.ownerId) throw apiError(403, 'admin_required');
+    if (request.method === 'GET' && path === '/api/admin/users') {
+      const users = accountStore.users.map((item) => ({
+        id: item.id, displayName: item.displayName, username: item.username,
+        tag: item.tag, isCreator: item.id === accountStore.ownerId, banned: Boolean(item.banned),
+      }));
+      return sendJson(response, 200, { users });
+    }
+    const banMatch = path.match(/^\/api\/admin\/users\/([\da-f-]+)\/ban$/i);
+    if (request.method === 'PATCH' && banMatch) {
+      const target = accountStore.users.find((item) => item.id === banMatch[1]);
+      if (!target) throw apiError(404, 'user_not_found');
+      if (target.id === accountStore.ownerId) throw apiError(400, 'cannot_ban_creator');
+      if (typeof body.banned !== 'boolean') throw apiError(400, 'invalid_ban_state');
+      target.banned = body.banned;
+      if (target.banned) {
+        for (const [token, userId] of Object.entries(accountStore.sessions)) {
+          if (userId === target.id) delete accountStore.sessions[token];
+        }
+      }
+      await saveAccountStore();
+      return sendJson(response, 200, { user: {
+        id: target.id, displayName: target.displayName, username: target.username,
+        tag: target.tag, banned: Boolean(target.banned),
+      } });
+    }
+    throw apiError(404, 'not_found');
+  }
 
   if (request.method === 'GET' && path === '/api/me') return sendJson(response, 200, { user: publicUser(user, true, true) });
   if (request.method === 'PATCH' && path === '/api/me') {

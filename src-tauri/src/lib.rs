@@ -2,10 +2,10 @@
 pub fn run() {
     let builder = tauri::Builder::default();
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(debug_assertions)))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(debug_assertions)))]
     let builder = builder.setup(|app| {
         // O protótipo local não consulta atualizações durante o desenvolvimento.
         // Em uma versão publicada, verifica silenciosamente e instala apenas pacotes assinados.

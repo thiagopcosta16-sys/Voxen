@@ -49,7 +49,7 @@
         <div class="community-sidebar-empty" id="community-sidebar-empty">Suas comunidades aparecerão aqui. Use + para criar uma.</div>
 
         <div class="sidebar-bottom">
-          <div class="profile-block"><div class="avatar self profile-avatar-display" id="profile-avatar-small">V</div><div class="profile-copy"><strong id="profile-display-name">Você</strong><small id="profile-at-handle">@voxen</small><small id="profile-discriminator">#000000</small><small id="profile-account-status" hidden></small><small id="profile-private-bio" hidden></small></div><button class="icon-button" id="audio-settings-open" aria-label="Abrir configurações de áudio e perfil" title="Configurações de áudio e perfil">⚙</button></div>
+          <div class="profile-block"><div class="avatar self profile-avatar-display" id="profile-avatar-small">V</div><div class="profile-copy"><strong id="profile-display-name">Você</strong><small id="profile-at-handle">@voxen</small><small id="profile-discriminator">#000000</small><small id="profile-account-status" hidden></small><small id="profile-private-bio" hidden></small></div><button class="icon-button admin-tools-open" id="admin-tools-open" type="button" aria-label="Ferramentas de administração" title="Ferramentas de administração" hidden>⚒</button><button class="icon-button" id="audio-settings-open" aria-label="Abrir configurações de áudio e perfil" title="Configurações de áudio e perfil">⚙</button></div>
           <div class="voice-status hidden" id="voice-status"><span class="status-dot"></span><span><strong id="voice-status-title">Conectado à voz</strong><small id="voice-status-detail">Sala de voz</small></span><button id="disconnect-voice" aria-label="Desconectar da voz" title="Desconectar">×</button></div>
         </div>
       </aside>
@@ -261,6 +261,17 @@
       <select class="audio-device-select" id="test-bot-destination"></select>
       <p class="invite-dialog-note" id="test-bot-note">No PV e nos canais de texto, o bot responde “oi para recebeu”. Na chamada, detecta sua voz, se muta e se desmuta após 1 s de silêncio.</p>
       <div class="dialog-actions"><button class="dialog-action" id="test-bot-add" type="button">Adicionar bot</button></div>
+    </dialog>
+    <dialog class="invite-dialog admin-tools-dialog" id="admin-tools-dialog" aria-labelledby="admin-tools-title">
+      <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar ferramentas administrativas">×</button></form>
+      <p class="eyebrow">VOXEN · #0</p>
+      <h2 id="admin-tools-title">Ferramentas de administração</h2>
+      <p class="invite-description">Gerencie contas e abra ferramentas locais de teste. Bloquear uma conta encerra as sessões dela no servidor.</p>
+      <div class="admin-tool-row"><button class="dialog-action secondary" id="admin-open-test-bots" type="button">Adicionar bots de teste</button></div>
+      <label for="admin-user-choice">Conta</label>
+      <select class="audio-device-select" id="admin-user-choice"></select>
+      <p class="invite-dialog-note" id="admin-user-status" aria-live="polite"></p>
+      <div class="dialog-actions"><button class="dialog-action secondary" id="admin-refresh-users" type="button">Atualizar lista</button><button class="dialog-action danger-button" id="admin-ban-user" type="button">Banir conta</button></div>
     </dialog>
     <dialog class="invite-dialog profile-detail-dialog" id="profile-detail-dialog" aria-labelledby="profile-detail-name">
       <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar perfil">×</button></form>

@@ -522,7 +522,11 @@ async function accountRequest(path, options = {}) {
   });
   let data = {};
   try { data = await response.json(); } catch {}
-  if (!response.ok) throw new Error(data.error || `Erro ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(data.error || `Erro ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 function accountErrorMessage(error) {
@@ -533,6 +537,8 @@ function accountErrorMessage(error) {
     invalid_username: 'O @ deve ter de 3 a 24 letras, números ou _.', invalid_display_name: 'O nome precisa ter até 32 caracteres.',
     invalid_avatar: 'A foto de perfil não pôde ser sincronizada. Escolha uma imagem menor.',
     request_too_large: 'Os dados enviados excederam o limite. Tente uma foto menor.', server_error: 'O servidor local não conseguiu concluir a solicitação.',
+    account_banned: 'Esta conta foi banida do VOXEN.', admin_required: 'Só a conta criadora #0 pode usar estas ferramentas.',
+    cannot_ban_creator: 'A conta criadora #0 não pode ser banida.', invalid_ban_state: 'A ação de banimento é inválida.',
     user_not_found: 'Não encontrei uma conta com esse @ ou #.', cannot_add_self: 'Você não pode adicionar sua própria conta.',
     already_friends: 'Essa pessoa já está na sua lista de amigos.', request_already_sent: 'O pedido já foi enviado.',
     friendship_required: 'Vocês precisam ser amigos para conversar.',
@@ -571,10 +577,16 @@ async function restoreAccountSession() {
     applyAccountUser(user);
     document.querySelector('#account-logout').hidden = false;
     await refreshFriends();
-  } catch {
-    localStorage.removeItem(ACCOUNT_TOKEN_KEY);
-    currentAccount = null;
-    updateTestBotAccess();
+  } catch (error) {
+    // An offline/unreachable server is not proof that the saved session is invalid.
+    // Keep its token so a temporary outage cannot silently log the user out.
+    if (error?.status === 401 || error?.status === 403) {
+      localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+      currentAccount = null;
+      updateTestBotAccess();
+    } else {
+      showToast('Servidor VOXEN indisponível. Sua sessão foi preservada; tente novamente quando ele estiver online.');
+    }
   }
 }
 function normalizeCrop(value) {
@@ -1150,11 +1162,19 @@ const testBotChoice = document.querySelector('#test-bot-choice');
 const testBotDestination = document.querySelector('#test-bot-destination');
 const testBotAddButton = document.querySelector('#test-bot-add');
 const testBotNote = document.querySelector('#test-bot-note');
-function canManageTestBots() { return String(currentAccount?.tag ?? '') === '0'; }
+const adminToolsDialog = document.querySelector('#admin-tools-dialog');
+const adminUserChoice = document.querySelector('#admin-user-choice');
+const adminUserStatus = document.querySelector('#admin-user-status');
+const adminBanButton = document.querySelector('#admin-ban-user');
+let adminUsers = [];
+function canManageTestBots() { return currentAccount?.isCreator === true; }
 function updateTestBotAccess() {
   const button = document.querySelector('#test-bot-add-open');
+  const adminButton = document.querySelector('#admin-tools-open');
   if (button) button.hidden = !canManageTestBots();
+  if (adminButton) adminButton.hidden = !canManageTestBots();
   if (!canManageTestBots() && testBotDialog.open) testBotDialog.close();
+  if (!canManageTestBots() && adminToolsDialog.open) adminToolsDialog.close();
 }
 function requireTestBotAccess() {
   if (canManageTestBots()) return true;
@@ -1211,6 +1231,64 @@ function openTestBotConversation(bot) {
   openDirectConversation(friend);
 }
 document.querySelector('#test-bot-add-open').addEventListener('click', openTestBotDialog);
+function selectedAdminUser() { return adminUsers.find((user) => user.id === adminUserChoice.value) ?? null; }
+function updateAdminUserStatus() {
+  const target = selectedAdminUser();
+  adminUserStatus.textContent = target ? `${target.displayName} · @${target.username}#${target.tag}${target.banned ? ' · banida' : ''}` : 'Nenhuma conta comum disponível para gerenciar.';
+  adminBanButton.disabled = !target;
+  adminBanButton.textContent = target?.banned ? 'Desbanir conta' : 'Banir conta';
+  adminBanButton.classList.toggle('danger-button', Boolean(target && !target.banned));
+}
+async function refreshAdminUsers() {
+  if (!canManageTestBots()) return;
+  adminUserStatus.textContent = 'Carregando contas…';
+  try {
+    const { users } = await accountRequest('/admin/users');
+    adminUsers = users.filter((user) => !user.isCreator);
+    const previous = adminUserChoice.value;
+    adminUserChoice.replaceChildren(...adminUsers.map((user) => new Option(
+      `${user.displayName} · @${user.username}#${user.tag}${user.banned ? ' (banida)' : ''}`, user.id,
+    )));
+    if (adminUsers.some((user) => user.id === previous)) adminUserChoice.value = previous;
+    updateAdminUserStatus();
+  } catch (error) {
+    adminUsers = [];
+    adminUserChoice.replaceChildren();
+    adminUserStatus.textContent = accountErrorMessage(error);
+    adminBanButton.disabled = true;
+  }
+}
+async function openAdminTools() {
+  if (!requireTestBotAccess()) return;
+  adminToolsDialog.showModal();
+  await refreshAdminUsers();
+}
+document.querySelector('#admin-tools-open').addEventListener('click', openAdminTools);
+document.querySelector('#admin-open-test-bots').addEventListener('click', () => {
+  if (!requireTestBotAccess()) return;
+  adminToolsDialog.close();
+  openTestBotDialog();
+});
+document.querySelector('#admin-refresh-users').addEventListener('click', refreshAdminUsers);
+adminUserChoice.addEventListener('change', updateAdminUserStatus);
+adminBanButton.addEventListener('click', async () => {
+  if (!requireTestBotAccess()) return;
+  const target = selectedAdminUser();
+  if (!target) return;
+  const banned = !target.banned;
+  if (banned && !window.confirm(`Banir @${target.username}#${target.tag}? A conta será desconectada e não poderá entrar novamente até ser desbanida.`)) return;
+  adminBanButton.disabled = true;
+  try {
+    await accountRequest(`/admin/users/${encodeURIComponent(target.id)}/ban`, {
+      method: 'PATCH', body: JSON.stringify({ banned }),
+    });
+    showToast(banned ? `@${target.username} foi banido do VOXEN.` : `@${target.username} foi desbanido.`);
+    await refreshAdminUsers();
+  } catch (error) {
+    adminUserStatus.textContent = accountErrorMessage(error);
+    adminBanButton.disabled = false;
+  }
+});
 testBotDestination.addEventListener('change', refreshTestBotChoice);
 testBotAddButton.addEventListener('click', async () => {
   if (!requireTestBotAccess()) return;
