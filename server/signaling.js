@@ -20,6 +20,8 @@ const rooms = new Map();
 const accountStorePath = process.env.VOXEN_ACCOUNT_STORE
   ?? join(dirname(fileURLToPath(import.meta.url)), 'data', 'accounts.json');
 let accountStore = { ownerId: null, users: [], sessions: {}, friendRequests: [], messages: [] };
+const gameActivities = new Map();
+const livePresence = new Map();
 let persistenceQueue = Promise.resolve();
 const accountStoreReady = (async () => {
   try {
@@ -45,14 +47,31 @@ function saveAccountStore() {
   });
   return persistenceQueue;
 }
-function publicUser(user, includeEmail = false, includeBio = false) {
+function publicUser(user, includeEmail = false, includeBio = false, includeActivity = false, includePresence = false) {
   const result = {
     id: user.id, displayName: user.displayName, username: user.username,
     tag: user.tag, avatar: user.avatar ?? '', isCreator: user.id === accountStore.ownerId,
   };
   if (includeEmail) result.email = user.email;
   if (includeBio) result.bio = user.bio ?? '';
+  if (includeActivity) result.activity = getLiveGameActivity(user.id);
+  if (includePresence) {
+    result.presenceSetting = ['online', 'dnd', 'idle', 'ghost'].includes(user.presenceStatus) ? user.presenceStatus : 'online';
+    result.presenceStatus = getLivePresence(user.id);
+  }
   return result;
+}
+function getLivePresence(userId) {
+  const presence = livePresence.get(userId);
+  if (presence && Date.now() - presence.updatedAt < 45_000) return presence.status;
+  if (presence) livePresence.delete(userId);
+  return 'offline';
+}
+function getLiveGameActivity(userId) {
+  const activity = gameActivities.get(userId);
+  if (activity && Date.now() - activity.updatedAt < 45_000) return { gameId: activity.gameId, startedAt: activity.startedAt };
+  if (activity) gameActivities.delete(userId);
+  return null;
 }
 function sendJson(response, status, data) {
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -200,7 +219,7 @@ async function handleAccountApi(request, response, url) {
     accountStore.users.push(user);
     const token = createSession(user);
     await saveAccountStore();
-    return sendJson(response, 201, { token, user: publicUser(user, true, true) });
+    return sendJson(response, 201, { token, user: publicUser(user, true, true, false, true) });
   }
 
   if (request.method === 'POST' && path === '/api/auth/login') {
@@ -211,7 +230,7 @@ async function handleAccountApi(request, response, url) {
     if (user.banned) throw apiError(403, 'account_banned');
     const token = createSession(user);
     await saveAccountStore();
-    return sendJson(response, 200, { token, user: publicUser(user, true, true) });
+    return sendJson(response, 200, { token, user: publicUser(user, true, true, false, true) });
   }
 
   const user = userFromRequest(request);
@@ -253,7 +272,29 @@ async function handleAccountApi(request, response, url) {
     throw apiError(404, 'not_found');
   }
 
-  if (request.method === 'GET' && path === '/api/me') return sendJson(response, 200, { user: publicUser(user, true, true) });
+  if (request.method === 'GET' && path === '/api/me') return sendJson(response, 200, { user: publicUser(user, true, true, true, true) });
+  if (request.method === 'POST' && path === '/api/me/presence') {
+    if (body.online === false) livePresence.delete(user.id);
+    else {
+      const status = String(body.status ?? user.presenceStatus ?? 'online');
+      if (!['online', 'dnd', 'idle', 'ghost'].includes(status)) throw apiError(400, 'invalid_presence_status');
+      const preferenceChanged = user.presenceStatus !== status;
+      user.presenceStatus = status;
+      livePresence.set(user.id, { status, updatedAt: Date.now() });
+      if (preferenceChanged) await saveAccountStore();
+    }
+    return sendJson(response, 200, { presenceStatus: getLivePresence(user.id) });
+  }
+  if (request.method === 'POST' && path === '/api/me/activity') {
+    const gameId = body.gameId === null ? null : String(body.gameId ?? '');
+    if (gameId && gameId !== 'minecraft') throw apiError(400, 'unsupported_game');
+    if (!gameId) gameActivities.delete(user.id);
+    else {
+      const previous = gameActivities.get(user.id);
+      gameActivities.set(user.id, { gameId, startedAt: previous?.gameId === gameId ? previous.startedAt : Date.now(), updatedAt: Date.now() });
+    }
+    return sendJson(response, 200, { activity: getLiveGameActivity(user.id) });
+  }
   if (request.method === 'PATCH' && path === '/api/me') {
     const displayName = String(body.displayName ?? '').trim().replace(/\s+/g, ' ');
     const username = String(body.username ?? '').trim().replace(/^@/, '').toLowerCase();
@@ -263,23 +304,27 @@ async function handleAccountApi(request, response, url) {
     if (!/^[a-z0-9_]{3,24}$/.test(username)) throw apiError(400, 'invalid_username');
     if (bio.length > 160) throw apiError(400, 'invalid_bio');
     if (avatar && (!/^data:image\/(?:webp|png|jpeg|gif);base64,[a-z0-9+/]+=*$/i.test(avatar) || avatar.length > 512 * 1024)) throw apiError(400, 'invalid_avatar');
+    const presenceStatus = body.presenceStatus === undefined ? user.presenceStatus : String(body.presenceStatus);
+    if (!['online', 'dnd', 'idle', 'ghost', undefined].includes(presenceStatus)) throw apiError(400, 'invalid_presence_status');
     if (accountStore.users.some((item) => item.id !== user.id && item.username === username)) throw apiError(409, 'username_taken');
     user.displayName = displayName; user.username = username; user.bio = bio; user.avatar = avatar;
+    if (presenceStatus) user.presenceStatus = presenceStatus;
     await saveAccountStore();
-    return sendJson(response, 200, { user: publicUser(user, true, true) });
+    return sendJson(response, 200, { user: publicUser(user, true, true, false, true) });
   }
   if (request.method === 'GET' && path.startsWith('/api/users/')) {
     const targetId = path.slice('/api/users/'.length);
     const target = accountStore.users.find((item) => item.id === targetId);
     if (!target) throw apiError(404, 'user_not_found');
-    return sendJson(response, 200, { user: publicUser(target, false, true) });
+    const friends = areFriends(user, target);
+    return sendJson(response, 200, { user: publicUser(target, false, true, friends, friends) });
   }
   if (request.method === 'GET' && path === '/api/friends') {
     const incoming = accountStore.friendRequests.filter((item) => item.toId === user.id && item.status === 'pending')
       .map((item) => ({ id: item.id, user: publicUser(accountStore.users.find((entry) => entry.id === item.fromId)) })).filter((item) => item.user);
     const outgoing = accountStore.friendRequests.filter((item) => item.fromId === user.id && item.status === 'pending')
       .map((item) => ({ id: item.id, user: publicUser(accountStore.users.find((entry) => entry.id === item.toId)) })).filter((item) => item.user);
-    const friends = (user.friends ?? []).map((id) => accountStore.users.find((entry) => entry.id === id)).filter(Boolean).map((item) => publicUser(item));
+    const friends = (user.friends ?? []).map((id) => accountStore.users.find((entry) => entry.id === id)).filter(Boolean).map((item) => publicUser(item, false, false, true, true));
     return sendJson(response, 200, { friends, incoming, outgoing });
   }
   if (request.method === 'POST' && path === '/api/friends/request') {

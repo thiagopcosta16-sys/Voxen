@@ -8,6 +8,7 @@
     <title>VOXEN — Comunidades em voz alta</title>
     <link rel="icon" href="assets/voxen-logo.png" />
     <link rel="stylesheet" href="styles.css" />
+    <script src="server-config.js"></script>
   </head>
   <body>
     <main class="app-shell">
@@ -49,7 +50,7 @@
         <div class="community-sidebar-empty" id="community-sidebar-empty">Suas comunidades aparecerão aqui. Use + para criar uma.</div>
 
         <div class="sidebar-bottom">
-          <div class="profile-block"><div class="avatar self profile-avatar-display" id="profile-avatar-small">V</div><div class="profile-copy"><strong id="profile-display-name">Você</strong><small id="profile-at-handle">@voxen</small><small id="profile-discriminator">#000000</small><small id="profile-account-status" hidden></small><small id="profile-private-bio" hidden></small></div><button class="icon-button admin-tools-open" id="admin-tools-open" type="button" aria-label="Ferramentas de administração" title="Ferramentas de administração" hidden>⚒</button><button class="icon-button" id="audio-settings-open" aria-label="Abrir configurações de áudio e perfil" title="Configurações de áudio e perfil">⚙</button></div>
+          <div class="profile-block"><div class="avatar self profile-avatar-display" id="profile-avatar-small">V</div><div class="profile-copy"><strong id="profile-display-name">Você</strong><small id="profile-at-handle">@voxen</small><small id="profile-discriminator">#000000</small><small id="profile-account-status" hidden></small><small id="profile-private-bio" hidden></small><div id="profile-game-activity" hidden></div></div><button class="icon-button admin-tools-open" id="admin-tools-open" type="button" aria-label="Ferramentas de administração" title="Ferramentas de administração" hidden>⚒</button><button class="icon-button" id="audio-settings-open" aria-label="Abrir configurações de áudio e perfil" title="Configurações de áudio e perfil">⚙</button></div>
           <div class="voice-status hidden" id="voice-status"><span class="status-dot"></span><span><strong id="voice-status-title">Conectado à voz</strong><small id="voice-status-detail">Sala de voz</small></span><button id="disconnect-voice" aria-label="Desconectar da voz" title="Desconectar">×</button></div>
         </div>
       </aside>
@@ -103,6 +104,7 @@
         <button class="dialog-action secondary" id="config-edit-community" type="button">Editar nome e imagem</button>
         <button class="dialog-action secondary" id="config-add-text-channel" type="button">Adicionar canal de texto</button>
         <button class="dialog-action secondary" id="config-add-voice-channel" type="button">Adicionar canal de voz</button>
+        <button class="dialog-action secondary" id="config-community-invite" type="button">Criar convite para o servidor</button>
         <button class="dialog-action" id="config-voice-invite" type="button">Convite para a voz</button>
       </div>
     </dialog>
@@ -176,6 +178,12 @@
         <p class="eyebrow">PERFIL LOCAL</p>
         <p class="invite-description">Apelido, @, bio e foto sincronizam pela conta local do VOXEN. Sem login, os dados ficam neste PC. A data de nascimento continua privada.</p>
         <button class="dialog-action secondary account-manage-button" id="account-open" type="button">Entrar ou gerenciar conta</button>
+        <fieldset class="presence-settings"><legend>Status de presença</legend><p>Escolha como sua presença aparece para seus amigos.</p><div class="presence-options" role="group" aria-label="Status de presença">
+          <button class="presence-option" type="button" data-presence-option="online" aria-pressed="true"><span class="presence-choice-dot online" aria-hidden="true"></span><span>Online</span></button>
+          <button class="presence-option" type="button" data-presence-option="dnd" aria-pressed="false"><span class="presence-choice-dot dnd" aria-hidden="true">−</span><span>Não perturbe</span></button>
+          <button class="presence-option" type="button" data-presence-option="idle" aria-pressed="false"><span class="presence-choice-dot idle" aria-hidden="true"></span><span>Ausente</span></button>
+          <button class="presence-option" type="button" data-presence-option="ghost" aria-pressed="false"><span class="presence-choice-dot ghost" aria-hidden="true"></span><span>Fantasma</span></button>
+        </div></fieldset>
         <div class="profile-image-row"><div class="image-preview profile-image-preview" id="profile-image-preview">V</div><div><label for="profile-image-input">Foto de perfil</label><input id="profile-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" /><button class="text-button" id="clear-profile-image" type="button">Remover foto</button></div></div>
         <div class="media-adjust-controls" aria-label="Ajustar foto de perfil">
           <label for="profile-avatar-zoom">Zoom <output id="profile-avatar-zoom-value">100%</output></label><input id="profile-avatar-zoom" type="range" min="50" max="200" value="100" />
@@ -212,12 +220,21 @@
       <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar">×</button></form>
       <p class="eyebrow" id="community-dialog-eyebrow">NOVA COMUNIDADE</p>
       <h2 id="community-dialog-title">Criar comunidade</h2>
-      <p class="invite-description">Nome e imagem ficam salvos somente neste PC enquanto o VOXEN não tiver contas e sincronização.</p>
+      <p class="invite-description">Crie um espaço para seus amigos ou entre em um usando um convite.</p>
       <label for="community-name-input">Nome da comunidade</label>
       <input class="form-input" id="community-name-input" maxlength="32" autocomplete="off" placeholder="Ex.: Minha comunidade" />
       <label for="community-image-input">Imagem da comunidade</label>
       <div class="image-custom-row"><div class="image-preview community-image-preview" id="community-image-preview">?</div><input id="community-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" /><button class="dialog-action secondary" id="clear-community-image" type="button">Remover</button></div>
-      <div class="dialog-actions"><button class="dialog-action" id="save-community" type="button">Criar comunidade</button></div>
+      <div class="dialog-actions"><button class="dialog-action secondary" id="community-join-open" type="button">Entrar com convite</button><button class="dialog-action" id="save-community" type="button">Criar comunidade</button></div>
+    </dialog>
+    <dialog class="invite-dialog" id="community-join-dialog" aria-labelledby="community-join-title">
+      <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar">×</button></form>
+      <p class="eyebrow">VOXEN · CONVITE</p>
+      <h2 id="community-join-title">Entrar em um servidor</h2>
+      <p class="invite-description">Cole o código de convite enviado por alguém da comunidade.</p>
+      <label for="community-join-code">Código de convite</label>
+      <div class="invite-code-row"><input id="community-join-code" maxlength="32" autocomplete="off" spellcheck="false" placeholder="Código de 32 caracteres" /><button class="dialog-action" id="community-join-confirm" type="button">Entrar</button></div>
+      <p class="invite-dialog-note">Só use convites de pessoas que você conhece.</p>
     </dialog>
     <dialog class="invite-dialog" id="create-channel-dialog" aria-labelledby="create-channel-title">
       <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar">×</button></form>
@@ -242,6 +259,11 @@
         <div class="dialog-actions account-actions"><button class="dialog-action secondary" id="continue-guest" type="button">Continuar sem conta</button><button class="dialog-action" id="account-submit" type="submit">Entrar</button></div>
         <button class="text-button account-logout" id="account-logout" type="button" hidden>Sair desta conta</button>
       </form>
+      <section class="account-voice-help" aria-label="Configuração de chamadas de voz">
+        <strong>Configurar chamadas de voz</strong>
+        <p>O Open Relay precisa ser ativado pelo administrador no servidor do VOXEN. A chave fica protegida fora do aplicativo.</p>
+        <button class="text-button" id="account-voice-help-open" type="button">Abrir Open Relay da Metered ↗</button>
+      </section>
     </dialog>
     <dialog class="invite-dialog" id="add-friend-dialog" aria-labelledby="add-friend-title">
       <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar">×</button></form>

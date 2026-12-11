@@ -4,7 +4,7 @@ VOXEN é um app desktop para comunidades e conversas. Salas de voz são parte ce
 
 ## Estado atual
 
-A interface existente é um protótipo local sem contatos ou comunidades de demonstração. Comunidades e canais podem ser criados e personalizados, incluindo nome e imagem. O perfil local aceita apelido, @, data de nascimento privada, bio, foto e apelido por comunidade. Esses dados ficam somente neste PC. A área de PV permanece vazia até haver contas e contatos reais; mensagens ainda não são sincronizadas ou entregues entre PCs. A sinalização local e o app usam WebRTC para áudio e compartilhamento de tela entre participantes na mesma máquina, com códigos de convite, seleção e troca de microfone ao vivo e teste manual de nível do microfone. O compartilhamento oferece modo automático ou ajustes de resolução até 1440p/2K e 30–60 FPS, com preferência salva no PC. Pessoas entram nas salas silenciadas e só pedem acesso ao microfone ao escolher ativá-lo. O áudio e o compartilhamento ainda precisam ser validados com duas janelas. Acesso pela internet, contas e hospedagem ainda não estão prontos.
+A interface tem suporte a contas, amizades e mensagens privadas por uma API. Para desenvolvimento, a configuração padrão ainda usa `127.0.0.1`. Uma primeira versão de backend Cloudflare foi adicionada em [server/cloudflare](server/cloudflare/README.md). No build configurado para Cloudflare, comunidades, canais e novas mensagens de texto sincronizam; os históricos locais anteriores não são migrados automaticamente. Chamadas usam WebRTC e tentam conexão direta via STUN; sem TURN, algumas redes restritivas podem impedir áudio e vídeo. Pessoas entram silenciadas; o app também permite selecionar microfone e compartilhar tela.
 
 ## Abrir o protótipo no navegador
 
@@ -32,7 +32,7 @@ O VOXEN tem atualização automática assinada no Windows. O código permanece p
 
 O link para baixar a versão mais recente é <https://github.com/thiagopcosta16-sys/Voxen-Downloads/releases/latest>. A versão 0.1.0 já está publicada; veja [DISTRIBUICAO.md](DISTRIBUICAO.md) para habilitar a publicação automática das próximas versões.
 
-Mesmo depois da distribuição do instalador, conversas e chamadas entre PCs não estarão prontas: o servidor de contas e sinalização atual só funciona localmente. A hospedagem desse serviço é uma etapa separada.
+O instalador já distribuído continua apontando para o serviço local. Para que amigos usem o backend compartilhado, é preciso publicar o Worker, definir `VOXEN_SERVER_BASE_URL` nas variáveis de Actions e compilar/publicar uma nova versão. Veja [server/cloudflare/README.md](server/cloudflare/README.md).
 
 ## Estrutura
 
@@ -41,10 +41,11 @@ Mesmo depois da distribuição do instalador, conversas e chamadas entre PCs nã
 - `src/assets/` — logo e recursos visuais da interface.
 - `scripts/dev.ps1` — configura as ferramentas e inicia ou compila o app.
 - `server/signaling.js` — sinalização WebSocket local, usada durante o desenvolvimento.
-- `server/README.md` — rotas locais e requisitos antes de pensar em hospedagem.
+- `server/README.md` — serviço local de desenvolvimento.
+- `server/cloudflare/` — backend compartilhado preparado para implantação na Cloudflare.
 - `src/voice-room.js` — captura de microfone/tela e conexões WebRTC entre participantes.
 - `PLANO-VOXEN.md` — etapas e escopo do MVP.
 
 ## Próxima etapa técnica
 
-Validar uma chamada com duas janelas, incluindo teste de microfone, silêncio, dispositivos de áudio, bots de teste e saída da sala. O servidor atual só escuta em `127.0.0.1`, limita a sala de demonstração a quatro pessoas reais e não oferece autorização de salas.
+Concluir a implantação Cloudflare, compilar uma versão conectada ao serviço e migrar a persistência de comunidades/canais para a nuvem.

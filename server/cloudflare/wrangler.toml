@@ -1,0 +1,25 @@
+name = "voxen-server"
+main = "worker.js"
+account_id = "9f273075fc2691f8e42bdbdc0ff3d095"
+compatibility_date = "2026-12-10"
+workers_dev = true
+
+[vars]
+MAX_ROOM_SIZE = "4"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "voxen"
+database_id = "a0a0fc05-1768-43c0-b379-0432abf38073"
+
+[[durable_objects.bindings]]
+name = "VOICE_ROOMS"
+class_name = "VoiceRoom"
+
+[[durable_objects.bindings]]
+name = "AUTH_LIMITERS"
+class_name = "AuthRateLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VoiceRoom", "AuthRateLimiter"]

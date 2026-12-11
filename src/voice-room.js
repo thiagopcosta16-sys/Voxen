@@ -1,4 +1,5 @@
-const SIGNALING_URL = 'ws://127.0.0.1:17315/signal';
+const SIGNALING_CONFIG = window.VOXEN_SERVER_CONFIG ?? {};
+const SIGNALING_URL = SIGNALING_CONFIG.signalingBase || 'ws://127.0.0.1:17315/signal';
 
 export class VoiceRoom {
   constructor({ onState, onParticipants, onError, onScreenShare, onLocalSpeaking }) {
@@ -74,74 +75,90 @@ export class VoiceRoom {
 
   connect(inviteCode, name) {
     return new Promise((resolve, reject) => {
-      const socket = new WebSocket(SIGNALING_URL);
-      this.socket = socket;
+      let socket = null;
       let settled = false;
       const timeout = window.setTimeout(() => {
         if (settled) return;
         settled = true;
-        reject(new Error('O servidor local de voz não respondeu.'));
+        reject(new Error('O servidor de voz do VOXEN não respondeu.'));
       }, 5000);
 
-      socket.addEventListener('open', () => {
-      socket.send(JSON.stringify({ type: 'join', inviteCode, peerId: this.peerId, name, muted: this.muted }));
-      }, { once: true });
+      const openSocket = async () => {
+        if (!SIGNALING_CONFIG.roomScopedSignaling) return new WebSocket(SIGNALING_URL);
+        const normalizedCode = String(inviteCode ?? '').toLowerCase();
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(normalizedCode));
+        const roomId = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+        return new WebSocket(`${SIGNALING_URL.replace(/\/$/, '')}/${roomId}`);
+      };
 
-      socket.addEventListener('message', (event) => {
-        let message;
-        try {
-          message = JSON.parse(event.data);
-        } catch {
-          return;
-        }
+      const attachSocketListeners = () => {
+        socket.addEventListener('open', () => {
+          socket.send(JSON.stringify({ type: 'join', inviteCode, peerId: this.peerId, name, muted: this.muted }));
+        }, { once: true });
 
-        if (message.type === 'joined' && !settled) {
-          settled = true;
-          window.clearTimeout(timeout);
-          try {
-            this.peerId = message.peerId;
-            this.iceServers = Array.isArray(message.iceServers) ? message.iceServers : [];
-            this.joined = true;
-            for (const peer of message.peers ?? []) {
-              this.participants.set(peer.id, peer);
-              this.createOffer(peer.id, peer.name).catch((error) => this.onError?.(error));
-            }
-            this.publishParticipants();
-            resolve();
-          } catch (error) {
-            reject(error);
+        socket.addEventListener('message', (event) => {
+          let message;
+          try { message = JSON.parse(event.data); }
+          catch { return; }
+
+          if (message.type === 'joined' && !settled) {
+            settled = true;
+            window.clearTimeout(timeout);
+            try {
+              this.peerId = message.peerId;
+              this.iceServers = Array.isArray(message.iceServers) ? message.iceServers : [];
+              this.joined = true;
+              for (const peer of message.peers ?? []) {
+                this.participants.set(peer.id, peer);
+                this.createOffer(peer.id, peer.name).catch((error) => this.onError?.(error));
+              }
+              this.publishParticipants();
+              resolve();
+            } catch (error) { reject(error); }
+            return;
           }
-          return;
-        }
 
-        if (message.type === 'error' && !settled) {
+          if (message.type === 'error' && !settled) {
+            settled = true;
+            window.clearTimeout(timeout);
+            reject(new Error(message.code === 'room-full'
+              ? 'A sala atingiu o limite de 4 pessoas nesta versão.'
+              : 'Não foi possível entrar na sala de voz.'));
+            return;
+          }
+
+          this.handleMessage(message).catch((error) => this.onError?.(error));
+        });
+
+        socket.addEventListener('error', () => {
+          if (settled) return;
           settled = true;
           window.clearTimeout(timeout);
-          reject(new Error(message.code === 'room-full'
-            ? 'A sala atingiu o limite de 4 pessoas nesta versão.'
-            : 'Não foi possível entrar na sala de voz.'));
-          return;
-        }
+          reject(new Error('Não foi possível conectar ao servidor de voz do VOXEN.'));
+        }, { once: true });
 
-        this.handleMessage(message).catch((error) => this.onError?.(error));
-      });
+        socket.addEventListener('close', () => {
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(timeout);
+            reject(new Error('O servidor de voz do VOXEN encerrou a conexão.'));
+          } else if (this.socket === socket && !this.closing && this.joined) {
+            this.leave(false);
+            this.onError?.(new Error('A conexão com a sala foi encerrada.'));
+          }
+        });
+      };
 
-      socket.addEventListener('error', () => {
+      openSocket().then((openedSocket) => {
+        if (settled) { openedSocket.close(); return; }
+        socket = openedSocket;
+        this.socket = openedSocket;
+        attachSocketListeners();
+      }).catch((error) => {
         if (settled) return;
         settled = true;
         window.clearTimeout(timeout);
-        reject(new Error('Não foi possível conectar ao servidor local de voz.'));
-      }, { once: true });
-
-      socket.addEventListener('close', () => {
-        if (!settled) {
-          settled = true;
-          window.clearTimeout(timeout);
-          reject(new Error('O servidor local de voz encerrou a conexão.'));
-        } else if (this.socket === socket && !this.closing && this.joined) {
-          this.leave(false);
-          this.onError?.(new Error('A conexão com a sala foi encerrada.'));
-        }
+        reject(error);
       });
     });
   }

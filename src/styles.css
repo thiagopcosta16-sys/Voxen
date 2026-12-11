@@ -219,6 +219,10 @@
 .dm-profile-button{flex:none;width:25px;height:25px;border-radius:6px;background:transparent;color:#858692;font-size:14px}
 .dm-profile-button:hover{background:#302a3a;color:#ded2fa}
 .account-feedback{margin:12px 0 0;padding:9px 10px;border:1px solid #694247;border-radius:8px;background:#321f24;color:#ffb6b6;font-size:10px;line-height:1.45}
+.account-voice-help{margin-top:16px;padding:12px;border:1px solid #34343d;border-radius:9px;background:#19191f}
+.account-voice-help strong{display:block;font-size:11px;color:#f2f0f8}
+.account-voice-help p{margin:6px 0 8px;color:#a5a1b3;font-size:10px;line-height:1.5}
+.account-voice-help .text-button{padding:0;color:#b99aff;font-size:10px;text-align:left}
 .profile-copy #profile-account-status{color:#69d7a3;font-size:8px}
 .voice-call-view{display:flex;flex:1;min-height:0;flex-direction:column;overflow:hidden;padding:18px 22px 12px;background:radial-gradient(ellipse at 50% 22%,#292633 0%,#17181d 56%,#141519 100%)}
 .voice-call-view[hidden]{display:none!important}
@@ -291,3 +295,41 @@
 .test-bot-member:hover{background:#22232a}
 .test-bot-member-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .test-bot-member small{margin-left:auto;color:#a890d9;font-size:8px;letter-spacing:.6px}
+.game-activity{display:flex;align-items:center;gap:9px;min-width:0;margin-top:12px;padding:8px;border:1px solid #36313f;border-radius:9px;background:#211f28;color:#e7e3ee}
+.game-activity-cover{width:58px;height:36px;flex:none;object-fit:cover;border-radius:5px;background:#292a30}
+.game-activity-copy{display:grid;gap:4px;min-width:0}
+.game-activity-copy strong{font-size:10px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.game-activity-copy small{color:#9694a0;font-size:9px}
+.member-profile-card>.game-activity{margin:8px 0 10px}
+.game-activity.compact{gap:5px;margin:4px 0 0;padding:0;border:0;background:transparent}
+.game-activity.compact .game-activity-cover{width:30px;height:22px;border-radius:4px}
+.game-activity.compact .game-activity-copy{gap:2px}
+.game-activity.compact .game-activity-copy strong{font-size:8px}
+.game-activity.compact .game-activity-copy small{font-size:8px}
+.dm-contact-row{flex-wrap:wrap}
+.dm-contact-row .friend-game-activity{flex:0 0 100%;margin:0 0 7px 42px}
+.profile-detail-game-activity{margin-top:15px}
+.presence-avatar{overflow:visible!important}
+.presence-avatar::after{content:attr(data-presence-symbol);position:absolute;z-index:5;right:-2px;bottom:-2px;display:grid;width:14px;height:14px;place-items:center;border:2px solid #17181d;border-radius:50%;background:#3ba55d;color:#fff;font:700 9px/1 'DM Sans',sans-serif;box-sizing:border-box}
+.presence-avatar[data-presence="online"]::after{content:"";background:#3ba55d}
+.presence-avatar[data-presence="dnd"]::after{content:"−";background:#ed4245;font-size:12px}
+.presence-avatar[data-presence="idle"]::after{content:"";background:#111216 url("assets/presence-idle.svg") center/cover no-repeat}
+.presence-avatar[data-presence="ghost"]::after,.presence-avatar[data-presence="offline"]::after{content:"";background:#858991}
+.avatar.mini.presence-avatar::after{right:-1px;bottom:-1px;width:10px;height:10px;border-width:1px;font-size:7px}
+.avatar.mini.presence-avatar[data-presence="dnd"]::after{font-size:9px}
+.avatar.mini.presence-avatar[data-presence="idle"]::after{background-size:cover}
+.member-profile-avatar.presence-avatar::after,.profile-detail-avatar.presence-avatar::after{width:16px;height:16px;border-width:3px;font-size:10px}
+.member-profile-avatar.presence-avatar[data-presence="dnd"]::after,.profile-detail-avatar.presence-avatar[data-presence="dnd"]::after{font-size:13px}
+.member-profile-avatar.presence-avatar[data-presence="idle"]::after,.profile-detail-avatar.presence-avatar[data-presence="idle"]::after{background-size:cover}
+.presence-settings{margin:14px 0 16px;padding:10px;border:1px solid #34313b;border-radius:9px;background:#1a1b20}
+.presence-settings legend{padding:0 4px;color:#dedbe6;font-size:10px;font-weight:600}
+.presence-settings>p{margin:0 0 9px;color:#92939e;font-size:9px}
+.presence-options{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.presence-option{display:flex;align-items:center;gap:7px;min-height:32px;padding:5px 7px;border:1px solid #34353d;border-radius:7px;background:#222329;color:#c7c6cf;text-align:left;font-size:9px}
+.presence-option:hover{border-color:#635674;background:#292731}
+.presence-option.selected{border-color:#8b70b5;background:#30283b;color:#f0eaff}
+.presence-choice-dot{display:grid;width:12px;height:12px;flex:none;place-items:center;border-radius:50%;font:700 10px/1 'DM Sans',sans-serif;color:#fff}
+.presence-choice-dot.online{background:#3ba55d}
+.presence-choice-dot.dnd{background:#ed4245}
+.presence-choice-dot.idle{background:#111216 url("assets/presence-idle.svg") center/cover no-repeat}
+.presence-choice-dot.ghost{background:#858991}

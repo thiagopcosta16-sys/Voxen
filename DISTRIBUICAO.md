@@ -23,6 +23,8 @@
 
 O app instalado verifica atualizações assinadas ao iniciar. Enquanto o token não for cadastrado, novas versões precisam ser compiladas e publicadas manualmente.
 
-## Limite atual para uso entre PCs
+## Backend compartilhado em preparação
 
-Distribuir e atualizar o executável não hospeda os dados. O serviço de contas, mensagens e chamadas do projeto ainda usa `127.0.0.1`; cada computador teria um servidor separado. Para as pessoas realmente conversarem entre si, também será preciso hospedar o backend com HTTPS/WSS e banco de dados. O instalador, sozinho, não resolve isso.
+O projeto agora tem um Worker Cloudflare com banco D1 para cadastro/login, perfil básico, amizades, PV, comunidades, canais, mensagens e sinalização WebSocket das chamadas. O backend ainda não está publicado na conta Cloudflare e o instalador já distribuído continua apontando para `127.0.0.1`.
+
+Para ativar o backend compartilhado, siga [server/cloudflare/README.md](server/cloudflare/README.md), configure `VOXEN_SERVER_BASE_URL` nas variáveis do repositório privado e publique um novo instalador. Históricos de mensagens locais anteriores não migram automaticamente. A mídia de voz continua WebRTC entre os participantes, com TURN opcional para redes que bloqueiam a ligação direta.

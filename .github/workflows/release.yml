@@ -31,10 +31,37 @@ jobs:
         env:
           VOXEN_DOWNLOADS_OWNER: thiagopcosta16-sys
           VOXEN_DOWNLOADS_REPO: Voxen-Downloads
+          VOXEN_SERVER_BASE_URL: ${{ vars.VOXEN_SERVER_BASE_URL }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:VOXEN_SERVER_BASE_URL)) {
+            throw "Configure a variável VOXEN_SERVER_BASE_URL com o domínio HTTPS do servidor VOXEN antes de publicar uma versão."
+          }
+          $serverUri = [Uri]$env:VOXEN_SERVER_BASE_URL
+          if ($serverUri.Scheme -ne 'https' -or $serverUri.UserInfo -or $serverUri.Query -or $serverUri.Fragment -or $serverUri.AbsolutePath -notin @('', '/')) {
+            throw "VOXEN_SERVER_BASE_URL deve ser apenas uma origem HTTPS, sem caminho, consulta ou credenciais."
+          }
+          $httpsOrigin = $serverUri.GetLeftPart([UriPartial]::Authority)
+          $wssOrigin = "wss://$($serverUri.Authority)"
+          try {
+            $health = Invoke-RestMethod -Uri "$httpsOrigin/healthz" -TimeoutSec 20
+          } catch {
+            throw "O servidor VOXEN não respondeu à verificação de saúde: $($_.Exception.Message)"
+          }
+          if ($health.status -ne 'ok' -or $health.database -ne 'ok') {
+            throw "O servidor VOXEN ou o banco D1 ainda não está pronto para publicação."
+          }
+          $serverConfig = @"
+          window.VOXEN_SERVER_CONFIG = Object.freeze({
+            apiBase: '$httpsOrigin/api',
+            signalingBase: '$wssOrigin/signal',
+            roomScopedSignaling: true,
+          });
+          "@
+          Set-Content -LiteralPath src/server-config.js -Value $serverConfig -Encoding utf8
           $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json -AsHashtable
           $publicKey = (Get-Content src-tauri/updater-pubkey.txt -Raw).Trim()
           $config.bundle.createUpdaterArtifacts = $true
+          $config.app.security.csp = $config.app.security.csp -replace 'connect-src[^;]*', "connect-src ipc: http://ipc.localhost $httpsOrigin $wssOrigin"
           $config.plugins = @{
             updater = @{
               pubkey = $publicKey
@@ -56,7 +83,7 @@ jobs:
           releaseCommitish: main
           tagName: ${{ github.ref_name }}
           releaseName: 'VOXEN ${{ github.ref_name }}'
-          releaseBody: 'Instalador do VOXEN para Windows. Versões instaladas verificam atualizações assinadas ao iniciar.'
+          releaseBody: 'VOXEN para Windows. Chamadas tentam conexão direta; TURN poderá ser ativado em uma versão futura para redes restritivas. Atualizações assinadas são verificadas ao iniciar.'
           releaseDraft: false
           prerelease: false
           uploadUpdaterJson: true

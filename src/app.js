@@ -203,6 +203,7 @@ function renderVoiceParticipants(participants) {
     rowAvatar.className = `avatar mini ${color}${isSelf ? ' profile-avatar' : ''}`;
     rowAvatar.textContent = initial;
     if (isSelf && currentProfile.avatar) setImagePreview(rowAvatar, currentProfile.avatar, initial, currentProfile.avatarCrop);
+    if (isSelf) setPresenceIndicator(rowAvatar, currentAccount ? normalizePresenceStatus(currentProfile.presenceStatus) : 'offline');
     const name = document.createElement('span');
     name.textContent = participant.name;
     row.append(rowAvatar, name);
@@ -468,22 +469,33 @@ function getTestBotFriend(bot) {
 let profileStorageKey = 'voxen.profile';
 const profileMediaDbName = 'voxen.profile-media';
 const ACCOUNT_TOKEN_KEY = 'voxen.accountToken';
-const ACCOUNT_API = 'http://127.0.0.1:17315/api';
+const ACCOUNT_API = window.VOXEN_SERVER_CONFIG?.apiBase || 'http://127.0.0.1:17315/api';
 let currentAccount = null;
 let friendsState = { friends: [], incoming: [], outgoing: [] };
 let activeDmUser = null;
 let dmRefreshTimer = 0;
 let friendsRefreshTimer = 0;
 let dmMessageSignature = '';
+let communityMessageRefreshTimer = 0;
+let activeCloudMessageIds = new Set();
 let profileBannerUrl = '';
 let profileBannerDraftUrl = '';
 let profileBannerDraftBlob = null;
 let profileBannerRemoved = false;
 let profileBannerDbPromise = null;
+let gameActivity = null;
+let lastGameActivityHeartbeat = 0;
+let lastDetectedGameId = undefined;
+let gameActivityTimer = 0;
+let gamePresenceRefreshTimer = 0;
+let presenceHeartbeatTimer = 0;
 localStorage.removeItem('voxen.dmContacts');
 let currentProfile = loadProfile();
 let communities = loadCommunities();
 let localMessages = loadLocalMessages();
+let cloudOwnedCommunityIds = new Set();
+let communitySyncTimer = 0;
+let communitySyncQueue = Promise.resolve();
 let currentCommunityId = null;
 let currentView = 'empty';
 let activeConversationKey = null;
@@ -502,6 +514,7 @@ function loadProfile(storageKey = profileStorageKey) {
       username: typeof saved.username === 'string' && /^[a-z0-9_]{3,24}$/.test(saved.username) ? saved.username : 'voxen',
       birthDate: typeof saved.birthDate === 'string' ? saved.birthDate : '',
       bio: typeof saved.bio === 'string' ? saved.bio.slice(0, 160) : '',
+      presenceStatus: normalizePresenceStatus(saved.presenceStatus),
       avatar: typeof saved.avatar === 'string' && saved.avatar.startsWith('data:image/') ? saved.avatar : '',
       avatarCrop: normalizeCrop(saved.avatarCrop),
       bannerId: typeof saved.bannerId === 'string' ? saved.bannerId : '',
@@ -510,8 +523,17 @@ function loadProfile(storageKey = profileStorageKey) {
       bannerEffect: normalizeBannerEffect(saved.bannerEffect),
     };
   } catch {
-    return { displayName: 'Você', username: 'voxen', birthDate: '', bio: '', avatar: '', avatarCrop: normalizeCrop(), bannerId: '', bannerType: 'image', bannerCrop: normalizeCrop(), bannerEffect: 'gradient' };
+    return { displayName: 'Você', username: 'voxen', birthDate: '', bio: '', presenceStatus: 'online', avatar: '', avatarCrop: normalizeCrop(), bannerId: '', bannerType: 'image', bannerCrop: normalizeCrop(), bannerEffect: 'gradient' };
   }
+}
+function normalizePresenceStatus(value) { return ['online', 'dnd', 'idle', 'ghost'].includes(value) ? value : 'online'; }
+function setPresenceIndicator(element, status, titlePrefix = '') {
+  if (!element) return;
+  const normalized = ['online', 'dnd', 'idle', 'ghost', 'offline'].includes(status) ? status : 'offline';
+  const labels = { online: 'Online', dnd: 'Não perturbe', idle: 'Ausente', ghost: 'Offline', offline: 'Offline' };
+  element.classList.add('presence-avatar');
+  element.dataset.presence = normalized;
+  element.title = `${titlePrefix}${labels[normalized]}`;
 }
 function saveProfile() { localStorage.setItem(profileStorageKey, JSON.stringify(currentProfile)); }
 async function accountRequest(path, options = {}) {
@@ -529,6 +551,17 @@ async function accountRequest(path, options = {}) {
   }
   return data;
 }
+async function sendPresenceHeartbeat(online = true) {
+  if (!currentAccount) return;
+  try {
+    await accountRequest('/me/presence', {
+      method: 'POST', body: JSON.stringify({ online, status: normalizePresenceStatus(currentProfile.presenceStatus) }),
+    });
+  } catch {
+    /* Presence expires automatically if the account server is unreachable. */
+  }
+  refreshOwnPresenceIndicators();
+}
 function accountErrorMessage(error) {
   const messages = {
     invalid_credentials: 'E-mail ou senha incorretos.', login_required: 'Entre na sua conta para usar essa função.',
@@ -536,18 +569,29 @@ function accountErrorMessage(error) {
     email_taken: 'Já existe uma conta com esse e-mail.', username_taken: 'Esse @ já está sendo usado.',
     invalid_username: 'O @ deve ter de 3 a 24 letras, números ou _.', invalid_display_name: 'O nome precisa ter até 32 caracteres.',
     invalid_avatar: 'A foto de perfil não pôde ser sincronizada. Escolha uma imagem menor.',
-    request_too_large: 'Os dados enviados excederam o limite. Tente uma foto menor.', server_error: 'O servidor local não conseguiu concluir a solicitação.',
+    request_too_large: 'Os dados enviados excederam o limite. Tente uma foto menor.', server_error: 'O servidor do VOXEN não conseguiu concluir a solicitação.',
+    creator_setup_required: 'O servidor ainda está sendo configurado pelo criador.', creator_registration_required: 'A conta do criador precisa ser criada primeiro.',
+    rate_limited: 'Muitas tentativas seguidas. Aguarde um minuto e tente de novo.',
     account_banned: 'Esta conta foi banida do VOXEN.', admin_required: 'Só a conta criadora #0 pode usar estas ferramentas.',
     cannot_ban_creator: 'A conta criadora #0 não pode ser banida.', invalid_ban_state: 'A ação de banimento é inválida.',
     user_not_found: 'Não encontrei uma conta com esse @ ou #.', cannot_add_self: 'Você não pode adicionar sua própria conta.',
     already_friends: 'Essa pessoa já está na sua lista de amigos.', request_already_sent: 'O pedido já foi enviado.',
     friendship_required: 'Vocês precisam ser amigos para conversar.',
+    community_membership_required: 'Você precisa entrar no servidor para ver esse conteúdo.',
+    community_owner_required: 'Só o dono do servidor pode alterar essas configurações.',
+    community_not_found: 'Esse servidor não existe mais.', community_id_taken: 'Esse servidor já está sincronizado.',
+    invalid_invite: 'O código de convite é inválido.', invite_expired: 'Esse convite expirou ou não existe mais.',
+    invalid_channel: 'Os dados de um canal são inválidos.', too_many_channels: 'Esse servidor atingiu o limite de canais.',
+    channel_not_found: 'Esse canal não existe mais.', invalid_community_name: 'O nome do servidor precisa ter até 64 caracteres.',
+    community_sync_pending: 'O servidor ainda está sincronizando. Tente enviar a mensagem novamente em instantes.',
   };
-  if (error instanceof TypeError) return 'Não consegui conectar ao servidor local do VOXEN. Inicie o app pelo atalho de desenvolvimento.';
+  if (error instanceof TypeError) return 'Não consegui conectar ao servidor do VOXEN. Verifique sua conexão e tente novamente.';
   return messages[error.message] || error.message || 'Não foi possível concluir a ação.';
 }
 function applyAccountUser(user) {
   currentAccount = user;
+  if (user.presenceSetting) currentProfile.presenceStatus = normalizePresenceStatus(user.presenceSetting);
+  gameActivity = user.activity || null;
   currentProfile = {
     ...currentProfile,
     displayName: user.displayName, username: user.username, bio: user.bio || '',
@@ -564,7 +608,10 @@ async function startAccountSession(data) {
   applyAccountUser(data.user);
   document.querySelector('#account-dialog').close();
   document.querySelector('#account-logout').hidden = false;
+  sendPresenceHeartbeat();
   await refreshFriends();
+  refreshGameActivity();
+  await syncCloudCommunities().catch((error) => showToast(accountErrorMessage(error)));
   if (currentView === 'dm') { clearInterval(friendsRefreshTimer); friendsRefreshTimer = window.setInterval(refreshFriends, 6000); }
   showToast(`Conectado como @${currentAccount.username}#${currentAccount.tag}.`);
 }
@@ -576,7 +623,10 @@ async function restoreAccountSession() {
     currentProfile = loadProfile(profileStorageKey);
     applyAccountUser(user);
     document.querySelector('#account-logout').hidden = false;
+    sendPresenceHeartbeat();
     await refreshFriends();
+    refreshGameActivity();
+    await syncCloudCommunities();
   } catch (error) {
     // An offline/unreachable server is not proof that the saved session is invalid.
     // Keep its token so a temporary outage cannot silently log the user out.
@@ -678,16 +728,27 @@ function updateProfileAppearance() {
   document.querySelector('#profile-at-handle').textContent = `@${currentProfile.username}`;
   document.querySelector('#profile-discriminator').textContent = currentAccount?.tag ? `#${currentAccount.tag}` : '';
   const accountStatus = document.querySelector('#profile-account-status');
-  accountStatus.textContent = currentAccount ? 'conectado' : '';
-  accountStatus.hidden = !currentAccount;
+  accountStatus.textContent = '';
+  accountStatus.hidden = true;
   const privateBio = document.querySelector('#profile-private-bio');
   privateBio.textContent = currentProfile.bio || '';
   privateBio.hidden = !currentProfile.bio;
   const accountButton = document.querySelector('#account-open');
   if (accountButton) accountButton.textContent = currentAccount ? `Conta · ${currentAccount.email || currentAccount.username}` : 'Entrar ou criar conta';
-  setImagePreview(document.querySelector('#profile-avatar-small'), currentProfile.avatar, currentProfile.displayName[0].toUpperCase(), currentProfile.avatarCrop);
+  const profileAvatar = document.querySelector('#profile-avatar-small');
+  setImagePreview(profileAvatar, currentProfile.avatar, currentProfile.displayName[0].toUpperCase(), currentProfile.avatarCrop);
+  setPresenceIndicator(profileAvatar, currentAccount ? normalizePresenceStatus(currentProfile.presenceStatus) : 'offline');
   if (currentView === 'community') renderMembers();
   refreshProfileBanner();
+}
+function refreshOwnPresenceIndicators() {
+  const status = currentAccount ? normalizePresenceStatus(currentProfile.presenceStatus) : 'offline';
+  setPresenceIndicator(document.querySelector('#profile-avatar-small'), status);
+  document.querySelectorAll('.member-profile-avatar,.member-profile-avatar-inline').forEach((avatar) => setPresenceIndicator(avatar, status));
+  const profileDialog = document.querySelector('#profile-detail-dialog');
+  if (profileDialog?.open && profileDialog.dataset.profileId === (currentAccount?.id || 'self')) {
+    setPresenceIndicator(profileDialog.querySelector('.profile-detail-avatar'), status);
+  }
 }
 async function refreshProfileBanner() {
   if (!currentProfile.bannerId) return;
@@ -742,7 +803,76 @@ function loadLocalMessages() {
     return saved;
   } catch { return {}; }
 }
-function saveCommunities() { localStorage.setItem(communitiesStorageKey, JSON.stringify(communities)); }
+function cloudBackendEnabled() { return window.VOXEN_SERVER_CONFIG?.roomScopedSignaling === true; }
+function isCommunityOwner(community) { return !community?.ownerId || community.ownerId === currentAccount?.id; }
+function communityCloudPayload(community) {
+  return {
+    id: community.id, name: community.name, icon: community.icon || '',
+    channels: community.channels || [],
+    voiceChannels: (community.voiceChannels || []).map(({ id, name, inviteCode }) => ({ id, name, inviteCode })),
+  };
+}
+async function syncCloudCommunities() {
+  if (!currentAccount || !cloudBackendEnabled()) return;
+  for (const community of [...communities]) {
+    if (community.ownerId && community.ownerId !== currentAccount.id) continue;
+    const payload = communityCloudPayload(community);
+    if (!community.ownerId) {
+      try {
+        await accountRequest('/communities', { method: 'POST', body: JSON.stringify(payload) });
+        community.ownerId = currentAccount.id; community.role = 'owner';
+        cloudOwnedCommunityIds.add(community.id);
+      } catch (error) {
+        if (error.message !== 'community_id_taken') throw error;
+        const existing = await accountRequest('/communities');
+        const remote = existing.communities.find((item) => item.id === community.id);
+        if (!remote) throw error;
+        Object.assign(community, remote);
+        if (remote.ownerId === currentAccount.id) cloudOwnedCommunityIds.add(community.id);
+      }
+    } else {
+      await accountRequest(`/communities/${encodeURIComponent(community.id)}`, { method: 'PATCH', body: JSON.stringify(payload) });
+      cloudOwnedCommunityIds.add(community.id);
+    }
+  }
+  for (const id of [...cloudOwnedCommunityIds]) {
+    if (communities.some((community) => community.id === id)) continue;
+    await accountRequest(`/communities/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    cloudOwnedCommunityIds.delete(id);
+  }
+  const result = await accountRequest('/communities');
+  const remoteCommunities = Array.isArray(result.communities) ? result.communities : [];
+  const remoteIds = new Set(remoteCommunities.map((item) => item.id));
+  const localOnly = communities.filter((item) => !remoteIds.has(item.id));
+  communities = [...remoteCommunities, ...localOnly];
+  cloudOwnedCommunityIds = new Set(remoteCommunities.filter((item) => item.ownerId === currentAccount.id).map((item) => item.id));
+  localStorage.setItem(communitiesStorageKey, JSON.stringify(communities));
+  renderCommunityRail();
+  if (currentView === 'community' && currentCommunityId) {
+    const active = communities.find((item) => item.id === currentCommunityId);
+    if (active) {
+      document.querySelector('#community-title').textContent = active.name;
+      setCommunityHeaderIcon(active);
+      document.querySelector('#community-settings-open').hidden = !isCommunityOwner(active);
+      document.querySelector('#add-channel').hidden = !isCommunityOwner(active);
+      document.querySelector('#add-voice-channel').hidden = !isCommunityOwner(active);
+      renderChannels(); renderVoiceChannels(); renderMembers();
+    }
+  }
+}
+function scheduleCloudCommunitySync() {
+  if (!currentAccount || !cloudBackendEnabled()) return;
+  window.clearTimeout(communitySyncTimer);
+  communitySyncTimer = window.setTimeout(() => {
+    communitySyncQueue = communitySyncQueue.then(() => syncCloudCommunities()).catch((error) => {
+      showToast(accountErrorMessage(error));
+    });
+  }, 400);
+}
+function saveCommunities() {
+  localStorage.setItem(communitiesStorageKey, JSON.stringify(communities));
+  scheduleCloudCommunitySync();
+}
 function saveLocalMessages() { localStorage.setItem(messagesStorageKey, JSON.stringify(localMessages)); }
 function getKey(communityId, channel) { return `community:${communityId}:${channel}`; }
 function getSelectedVoiceChannel() {
@@ -760,6 +890,7 @@ function displayTime(timestamp) {
 }
 function isOwnMessage(record) {
   if (typeof record.isMe === 'boolean') return record.isMe;
+  if (currentAccount && typeof record.userId === 'string') return record.userId === currentAccount.id;
   return record.sender === 'Você' || record.sender === currentProfile.displayName;
 }
 function messageSenderKey(record) {
@@ -845,6 +976,7 @@ function renderChannels() {
   const list = document.querySelector('#channel-list');
   list.replaceChildren();
   const community = communities.find((item) => item.id === currentCommunityId);
+  document.querySelector('#add-channel').hidden = Boolean(community && !isCommunityOwner(community));
   (community?.channels || []).forEach((channel) => {
     const button = document.createElement('button');
     button.className = 'channel'; button.dataset.channel = channel;
@@ -857,6 +989,7 @@ function renderVoiceChannels() {
   const list = document.querySelector('#voice-channel-list');
   list.replaceChildren();
   const community = communities.find((item) => item.id === currentCommunityId);
+  document.querySelector('#add-voice-channel').hidden = Boolean(community && !isCommunityOwner(community));
   (community?.voiceChannels || []).forEach((channel) => {
     const entry = document.createElement('div'); entry.className = 'voice-channel-entry';
     const button = document.createElement('button');
@@ -870,6 +1003,7 @@ function renderVoiceChannels() {
     }
     button.append(icon, name, state);
     const tools = document.createElement('span'); tools.className = 'voice-channel-tools';
+    tools.hidden = Boolean(community && !isCommunityOwner(community));
     const rename = document.createElement('button'); rename.type = 'button'; rename.dataset.voiceAction = 'rename'; rename.dataset.voiceChannel = channel.id; rename.setAttribute('aria-label', `Renomear ${channel.name}`); rename.title = 'Renomear'; rename.textContent = '✎';
     const remove = document.createElement('button'); remove.type = 'button'; remove.dataset.voiceAction = 'delete'; remove.dataset.voiceChannel = channel.id; remove.setAttribute('aria-label', `Excluir ${channel.name}`); remove.title = 'Excluir'; remove.textContent = '×';
     tools.append(rename, remove);
@@ -906,12 +1040,14 @@ function renderMembers() {
     banner.append(mediaFrame);
     const avatar = document.createElement('div'); avatar.className = 'avatar self member-profile-avatar';
     setImagePreview(avatar, currentProfile.avatar, displayName[0].toUpperCase(), currentProfile.avatarCrop);
+    setPresenceIndicator(avatar, currentAccount ? normalizePresenceStatus(currentProfile.presenceStatus) : 'offline');
     banner.append(avatar); card.append(banner);
   }
   const row = document.createElement('div'); row.className = `member-profile-info${profileBannerUrl ? ' has-banner' : ''}`;
   if (!profileBannerUrl) {
     const avatar = document.createElement('div'); avatar.className = 'avatar self member-profile-avatar-inline';
     setImagePreview(avatar, currentProfile.avatar, displayName[0].toUpperCase(), currentProfile.avatarCrop);
+    setPresenceIndicator(avatar, currentAccount ? normalizePresenceStatus(currentProfile.presenceStatus) : 'offline');
     row.append(avatar);
   }
   const copy = document.createElement('span'); copy.className = 'member-profile-copy';
@@ -919,13 +1055,16 @@ function renderMembers() {
   const username = document.createElement('small'); username.textContent = `@${currentProfile.username}`;
   copy.append(label, username);
   if (currentAccount?.tag) { const tag = document.createElement('small'); tag.textContent = `#${currentAccount.tag}`; copy.append(tag); }
-  row.append(copy); card.append(row); group.append(card);
+  row.append(copy); card.append(row);
+  const activity = createGameActivityElement(gameActivity);
+  if (activity) card.append(activity);
+  group.append(card);
   card.tabIndex = 0; card.setAttribute('role', 'button');
   card.setAttribute('aria-label', `Ver perfil de ${displayName}`);
   card.title = 'Clique para ver o perfil';
-  card.addEventListener('click', () => showProfileDetails({ ...currentProfile, displayName }, profileBannerUrl));
+  card.addEventListener('click', () => showProfileDetails({ ...currentProfile, id: currentAccount?.id, activity: gameActivity, displayName }, profileBannerUrl));
   card.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); showProfileDetails({ ...currentProfile, displayName }, profileBannerUrl); }
+    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); showProfileDetails({ ...currentProfile, id: currentAccount?.id, activity: gameActivity, displayName }, profileBannerUrl); }
   });
   communityBots.forEach((bot) => {
     const entry = document.createElement('button');
@@ -940,6 +1079,7 @@ function renderMembers() {
 }
 function showProfileDetails(profile, bannerUrl = '') {
   const content = document.querySelector('#profile-detail-content'); content.replaceChildren();
+  document.querySelector('#profile-detail-dialog').dataset.profileId = profile.id || 'self';
   const banner = document.createElement('div'); banner.className = 'profile-detail-banner';
   if (bannerUrl) {
     const media = document.createElement(profile.bannerType === 'video' ? 'video' : 'img'); media.src = bannerUrl;
@@ -950,13 +1090,76 @@ function showProfileDetails(profile, bannerUrl = '') {
   }
   const avatar = document.createElement('div'); avatar.className = 'avatar profile-detail-avatar';
   setImagePreview(avatar, profile.avatar || '', (profile.displayName || '?').slice(0, 1).toUpperCase(), profile.avatarCrop);
+  setPresenceIndicator(avatar, profile.id === currentAccount?.id
+    ? (currentAccount ? normalizePresenceStatus(currentProfile.presenceStatus) : 'offline')
+    : (profile.presenceStatus || 'offline'));
   const name = document.createElement('h2'); name.id = 'profile-detail-name'; name.textContent = profile.displayName || 'Perfil';
   const handle = document.createElement('p'); handle.className = 'profile-detail-handle';
   handle.textContent = `@${profile.username || 'voxen'}${profile.tag ? `#${profile.tag}` : ''}`;
   const bioTitle = document.createElement('p'); bioTitle.className = 'eyebrow profile-detail-bio-label'; bioTitle.textContent = 'SOBRE MIM';
   const bio = document.createElement('p'); bio.className = 'profile-detail-bio'; bio.textContent = profile.bio?.trim() || 'Esta pessoa ainda não escreveu uma bio.';
   content.append(banner, avatar, name, handle, bioTitle, bio);
+  const activity = createGameActivityElement(profile.activity || (profile.id === currentAccount?.id ? gameActivity : null));
+  if (activity) content.append(activity);
   document.querySelector('#profile-detail-dialog').showModal();
+}
+const GAME_CATALOG = {
+  minecraft: { name: 'Minecraft', cover: 'assets/game-covers/minecraft.svg' },
+};
+function formatGameElapsed(startedAt) {
+  const minutes = Math.max(0, Math.floor((Date.now() - Number(startedAt || Date.now())) / 60_000));
+  if (minutes < 1) return 'há menos de 1 min';
+  if (minutes < 60) return `há ${minutes} min`;
+  const hours = Math.floor(minutes / 60); const remaining = minutes % 60;
+  return remaining ? `há ${hours} h ${remaining} min` : `há ${hours} h`;
+}
+function createGameActivityElement(activity, compact = false) {
+  const game = activity && GAME_CATALOG[activity.gameId];
+  if (!game) return null;
+  const item = document.createElement('div'); item.className = `game-activity${compact ? ' compact' : ''}`;
+  const cover = document.createElement('img'); cover.className = 'game-activity-cover'; cover.src = game.cover; cover.alt = `Capa de ${game.name}`;
+  const copy = document.createElement('span'); copy.className = 'game-activity-copy';
+  const label = document.createElement('strong'); label.textContent = `Jogando ${game.name}`;
+  const elapsed = document.createElement('small'); elapsed.textContent = formatGameElapsed(activity.startedAt);
+  copy.append(label, elapsed); item.append(cover, copy); return item;
+}
+async function refreshGameActivity() {
+  let detected = null;
+  try {
+    detected = await window.__TAURI__?.core?.invoke?.('get_game_activity') ?? null;
+  } catch { detected = null; }
+  if (detected && !GAME_CATALOG[detected]) detected = null;
+  const changed = detected !== lastDetectedGameId;
+  const heartbeatDue = Date.now() - lastGameActivityHeartbeat > 25_000;
+  if (currentAccount && (changed || (detected && heartbeatDue))) {
+    try {
+      const result = await accountRequest('/me/activity', { method: 'POST', body: JSON.stringify({ gameId: detected }) });
+      gameActivity = result.activity || null;
+      currentAccount.activity = gameActivity;
+      lastGameActivityHeartbeat = Date.now();
+    } catch {
+      lastGameActivityHeartbeat = Date.now();
+      /* Activity remains local when the account server is offline. */
+    }
+  }
+  if (!currentAccount) {
+    if (detected !== lastDetectedGameId) gameActivity = detected ? { gameId: detected, startedAt: Date.now() } : null;
+  }
+  if (currentAccount && detected !== lastDetectedGameId) {
+    gameActivity = detected ? { gameId: detected, startedAt: detected === gameActivity?.gameId ? gameActivity.startedAt : Date.now() } : null;
+  }
+  lastDetectedGameId = detected;
+  const compact = createGameActivityElement(gameActivity, true);
+  const slot = document.querySelector('#profile-game-activity');
+  slot.replaceChildren(); slot.hidden = !compact;
+  if (compact) slot.append(compact);
+  if (currentView === 'community') renderMembers();
+  const profileDialog = document.querySelector('#profile-detail-dialog');
+  if (profileDialog.open && profileDialog.dataset.profileId === (currentAccount?.id || 'self')) {
+    profileDialog.querySelector('.profile-detail-game-activity')?.remove();
+    const detail = createGameActivityElement(gameActivity);
+    if (detail) { detail.classList.add('profile-detail-game-activity'); profileDialog.querySelector('#profile-detail-content').append(detail); }
+  }
 }
 async function openFriendProfile(user) {
   try {
@@ -1005,6 +1208,7 @@ function openCommunity(communityId, channel = 'geral') {
   document.querySelector('#text-channel-heading').hidden = false;
   document.querySelector('#community-title').textContent = community.name;
   setCommunityHeaderIcon(community);
+  document.querySelector('#community-settings-open').hidden = !isCommunityOwner(community);
   document.querySelector('#members-title-text').textContent = 'NA COMUNIDADE';
   document.querySelector('#member-group').hidden = false;
   document.querySelector('#voice-widget').hidden = true;
@@ -1027,8 +1231,36 @@ function selectChannel(channel, announce = true) {
   document.querySelector('#message-input').placeholder = `Conversar em #${channel}`;
   document.querySelector('#composer-wrap').hidden = false;
   renderMessages(`# ${channel}`, `Canal de texto da comunidade ${community.name}.`);
+  clearInterval(communityMessageRefreshTimer);
+  activeCloudMessageIds = new Set();
+  if (currentAccount && cloudBackendEnabled() && community.ownerId) {
+    refreshCommunityMessages(true).catch((error) => showToast(accountErrorMessage(error)));
+    communityMessageRefreshTimer = window.setInterval(() => refreshCommunityMessages(false).catch(() => {}), 5000);
+  }
   if (voiceRoom.joined && activeVoiceCommunityId === currentCommunityId) voiceRoom.publishParticipants();
   if (announce) showToast(`#${channel}`);
+}
+async function refreshCommunityMessages(initial = false) {
+  const community = communities.find((item) => item.id === currentCommunityId);
+  const channel = document.querySelector('.channel.active')?.dataset.channel;
+  if (!currentAccount || !community?.ownerId || currentView !== 'community' || !channel) return;
+  const key = getKey(community.id, channel);
+  const query = new URLSearchParams({ channel: `text-${channel}` });
+  const result = await accountRequest(`/communities/${encodeURIComponent(community.id)}/messages?${query}`);
+  const messages = Array.isArray(result.messages) ? result.messages : [];
+  if (initial || activeConversationKey !== key) {
+    const localOnlyMessages = (localMessages[key] || []).filter((message) => !message.id);
+    localMessages[key] = [...localOnlyMessages, ...messages].sort((first, second) => messageTimestamp(first) - messageTimestamp(second));
+    activeCloudMessageIds = new Set(messages.map((message) => message.id));
+    saveLocalMessages();
+    if (activeConversationKey === key) renderMessages(`# ${channel}`, `Canal de texto da comunidade ${community.name}.`);
+    return;
+  }
+  for (const message of messages) {
+    if (activeCloudMessageIds.has(message.id)) continue;
+    activeCloudMessageIds.add(message.id);
+    appendLocalConversationMessage(key, message);
+  }
 }
 function renderDmList() {
   const list = document.querySelector('#dm-list');
@@ -1041,6 +1273,7 @@ function renderDmList() {
     button.classList.toggle('active', activeDmUser?.id === friend.id);
     const avatar = document.createElement('span'); avatar.className = 'avatar';
     setImagePreview(avatar, friend.avatar, (friend.displayName || '?').slice(0, 1).toUpperCase());
+    if (!friend.isTestBot) setPresenceIndicator(avatar, friend.presenceStatus || 'offline');
     const copy = document.createElement('span'); copy.className = 'dm-contact-copy';
     const name = document.createElement('strong'); name.textContent = friend.displayName;
     const handle = document.createElement('small'); handle.textContent = `@${friend.username}#${friend.tag}`;
@@ -1053,6 +1286,8 @@ function renderDmList() {
       ? showProfileDetails({ displayName: friend.displayName, username: friend.username, tag: 'BOT', bio: 'Bot local para testar mensagens privadas e chamadas.' })
       : openFriendProfile(friend));
     row.append(button, profileButton); list.append(row);
+    const activity = createGameActivityElement(friend.activity, true);
+    if (activity) { activity.classList.add('friend-game-activity'); row.append(activity); }
   }
   const empty = contacts.length === 0;
   document.querySelector('#dm-empty-note').hidden = !empty;
@@ -1132,6 +1367,7 @@ function openDirectConversation(friend) {
   dmRefreshTimer = window.setInterval(refreshDirectConversation, 2500);
 }
 function openDirectMessages() {
+  clearInterval(communityMessageRefreshTimer);
   currentView = 'dm'; currentCommunityId = null; activeConversationKey = null; activeDmUser = null;
   voiceCallViewActive = false; document.querySelector('#voice-call-view').hidden = true; messageScroll.hidden = false;
   clearInterval(dmRefreshTimer);
@@ -1350,6 +1586,8 @@ document.querySelector('#server-list').addEventListener('contextmenu', (event) =
   if (!button) return;
   event.preventDefault();
   serverContextCommunityId = button.dataset.community;
+  const community = communities.find((item) => item.id === serverContextCommunityId);
+  for (const action of serverContextMenu.querySelectorAll('[data-server-action]')) action.hidden = !isCommunityOwner(community);
   serverContextMenu.hidden = false;
   const rect = serverContextMenu.getBoundingClientRect();
   serverContextMenu.style.left = `${Math.max(8, Math.min(event.clientX, window.innerWidth - rect.width - 8))}px`;
@@ -1478,6 +1716,7 @@ function showCommunityDialog(communityId = null) {
   document.querySelector('#community-dialog-eyebrow').textContent = community ? 'PERSONALIZAR COMUNIDADE' : 'NOVA COMUNIDADE';
   document.querySelector('#community-dialog-title').textContent = community ? 'Editar comunidade' : 'Criar comunidade';
   document.querySelector('#save-community').textContent = community ? 'Salvar alterações' : 'Criar comunidade';
+  document.querySelector('#community-join-open').hidden = Boolean(community);
   previewCommunityImage();
   communityDialog.showModal(); communityNameInput.focus();
 }
@@ -1491,6 +1730,9 @@ function showCommunityConfig(communityId) {
   if (currentCommunityId !== communityId) openCommunity(communityId);
   document.querySelector('#community-config-title').textContent = `Configurar ${community.name}`;
   document.querySelector('#community-config-summary').textContent = `${community.channels.length} ${community.channels.length === 1 ? 'canal de texto' : 'canais de texto'} · ${community.voiceChannels.length} ${community.voiceChannels.length === 1 ? 'canal de voz' : 'canais de voz'}.`;
+  const owner = isCommunityOwner(community);
+  for (const id of ['config-edit-community', 'config-add-text-channel', 'config-add-voice-channel']) document.querySelector(`#${id}`).hidden = !owner;
+  document.querySelector('#config-community-invite').hidden = !currentAccount || !cloudBackendEnabled();
   communityConfigDialog.showModal();
 }
 function showDeleteCommunity(communityId) {
@@ -1498,7 +1740,7 @@ function showDeleteCommunity(communityId) {
   if (!community) return;
   pendingDeleteCommunityId = communityId;
   document.querySelector('#delete-community-title').textContent = `Excluir ${community.name}?`;
-  document.querySelector('#delete-community-description').textContent = 'A comunidade e o histórico local dos canais dela serão removidos deste PC.';
+  document.querySelector('#delete-community-description').textContent = 'A comunidade será removida para todos os membros. Canais e mensagens dela também serão apagados.';
   document.querySelector('#delete-community-dialog').showModal();
 }
 document.querySelector('#server-context-menu').addEventListener('click', (event) => {
@@ -1522,6 +1764,42 @@ document.querySelector('#config-add-voice-channel').addEventListener('click', ()
   communityConfigDialog.close();
   if (currentCommunityId !== configuringCommunityId) openCommunity(configuringCommunityId);
   showVoiceChannelDialog();
+});
+document.querySelector('#config-community-invite').addEventListener('click', async () => {
+  if (!configuringCommunityId || !currentAccount) return;
+  try {
+    const { code, expiresAt } = await accountRequest(`/communities/${encodeURIComponent(configuringCommunityId)}/invites`, { method: 'POST', body: '{}' });
+    try { await navigator.clipboard.writeText(code); } catch {}
+    const expiration = new Date(expiresAt).toLocaleDateString('pt-BR');
+    window.prompt(`Convite válido até ${expiration}. Copie e envie para um amigo:`, code);
+  } catch (error) { showToast(accountErrorMessage(error)); }
+});
+document.querySelector('#community-join-open').addEventListener('click', () => {
+  if (!currentAccount) { communityDialog.close(); document.querySelector('#account-dialog').showModal(); return; }
+  if (!cloudBackendEnabled()) { showToast('Entre em uma versão conectada ao servidor VOXEN para usar convites.'); return; }
+  communityDialog.close(); document.querySelector('#community-join-code').value = '';
+  document.querySelector('#community-join-dialog').showModal(); document.querySelector('#community-join-code').focus();
+});
+document.querySelector('#community-join-confirm').addEventListener('click', async () => {
+  const button = document.querySelector('#community-join-confirm');
+  const codeInput = document.querySelector('#community-join-code');
+  const code = codeInput.value.trim().toLowerCase();
+  if (!/^[a-f0-9]{32}$/.test(code)) { showToast('O código do servidor precisa ter 32 caracteres hexadecimais.'); codeInput.focus(); return; }
+  button.disabled = true;
+  try {
+    const result = await accountRequest('/community-invites/join', { method: 'POST', body: JSON.stringify({ code }) });
+    const community = result.community;
+    const index = communities.findIndex((item) => item.id === community.id);
+    if (index >= 0) communities[index] = community; else communities.unshift(community);
+    localStorage.setItem(communitiesStorageKey, JSON.stringify(communities));
+    document.querySelector('#community-join-dialog').close();
+    openCommunity(community.id, community.channels[0] || 'geral');
+    showToast(`Você entrou em ${community.name}.`);
+  } catch (error) { showToast(accountErrorMessage(error)); }
+  finally { button.disabled = false; }
+});
+document.querySelector('#community-join-code').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') { event.preventDefault(); document.querySelector('#community-join-confirm').click(); }
 });
 document.querySelector('#config-voice-invite').addEventListener('click', () => {
   communityConfigDialog.close();
@@ -1595,6 +1873,7 @@ let profileAvatarDraft = currentProfile.avatar;
 let profileAvatarCropDraft = normalizeCrop(currentProfile.avatarCrop);
 let profileBannerCropDraft = normalizeCrop(currentProfile.bannerCrop);
 let profileFieldsLoaded = false;
+let profilePresenceDraft = normalizePresenceStatus(currentProfile.presenceStatus);
 function selectSettingsTab(tabName) {
   const audioSelected = tabName === 'audio';
   document.querySelector('#settings-audio-tab').classList.toggle('active', audioSelected);
@@ -1611,6 +1890,8 @@ function populateProfileFields() {
   document.querySelector('#profile-username-input').value = currentProfile.username;
   document.querySelector('#profile-birthdate-input').value = currentProfile.birthDate;
   document.querySelector('#profile-bio-input').value = currentProfile.bio;
+  profilePresenceDraft = normalizePresenceStatus(currentProfile.presenceStatus);
+  renderPresenceOptions();
   const now = new Date();
   document.querySelector('#profile-birthdate-input').max = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   document.querySelector('#server-nickname-field').hidden = !currentCommunityId;
@@ -1662,6 +1943,21 @@ for (const [prefix, key] of [['profile-avatar', 'avatar'], ['profile-banner', 'b
 }
 document.querySelector('#settings-audio-tab').addEventListener('click', () => selectSettingsTab('audio'));
 document.querySelector('#settings-profile-tab').addEventListener('click', () => selectSettingsTab('profile'));
+function renderPresenceOptions() {
+  document.querySelectorAll('[data-presence-option]').forEach((button) => {
+    const selected = button.dataset.presenceOption === profilePresenceDraft;
+    button.classList.toggle('selected', selected);
+    button.setAttribute('aria-pressed', String(selected));
+  });
+}
+document.querySelectorAll('[data-presence-option]').forEach((button) => button.addEventListener('click', () => {
+  profilePresenceDraft = normalizePresenceStatus(button.dataset.presenceOption);
+  currentProfile.presenceStatus = profilePresenceDraft;
+  saveProfile();
+  renderPresenceOptions();
+  updateProfileAppearance();
+  if (currentAccount) sendPresenceHeartbeat();
+}));
 profileBannerEffectInput.addEventListener('change', renderProfileBannerPreview);
 profileImageInput.addEventListener('change', async () => {
   try {
@@ -1697,6 +1993,7 @@ document.querySelector('#save-profile').addEventListener('click', async () => {
   const username = document.querySelector('#profile-username-input').value.trim().replace(/^@/, '').toLowerCase();
   const birthDate = document.querySelector('#profile-birthdate-input').value;
   const bio = document.querySelector('#profile-bio-input').value.trim();
+  const presenceStatus = normalizePresenceStatus(profilePresenceDraft);
   const nickname = document.querySelector('#server-nickname-input').value.trim();
   if (!displayName || displayName.length > 32) { showToast('O apelido precisa ter entre 1 e 32 caracteres.'); return; }
   if (!/^[a-z0-9_]{3,24}$/.test(username)) { showToast('O @ deve ter de 3 a 24 letras, números ou _.'); return; }
@@ -1719,12 +2016,12 @@ document.querySelector('#save-profile').addEventListener('click', async () => {
   let updatedAccount = null;
   if (currentAccount) {
     try {
-      ({ user: updatedAccount } = await accountRequest('/me', { method: 'PATCH', body: JSON.stringify({ displayName, username, bio, avatar: profileAvatarDraft }) }));
+      ({ user: updatedAccount } = await accountRequest('/me', { method: 'PATCH', body: JSON.stringify({ displayName, username, bio, avatar: profileAvatarDraft, presenceStatus }) }));
     } catch (error) { showToast(accountErrorMessage(error)); return; }
   }
   const community = communities.find((item) => item.id === currentCommunityId);
   currentProfile = {
-    ...currentProfile, displayName, username, birthDate, bio, avatar: profileAvatarDraft,
+    ...currentProfile, displayName, username, birthDate, bio, presenceStatus, avatar: profileAvatarDraft,
     avatarCrop: normalizeCrop(profileAvatarCropDraft), bannerId, bannerType,
     bannerCrop: normalizeCrop(profileBannerCropDraft), bannerEffect: normalizeBannerEffect(profileBannerEffectInput.value),
   };
@@ -1740,12 +2037,14 @@ document.querySelector('#save-profile').addEventListener('click', async () => {
     saveCommunities();
   }
   saveProfile(); updateProfileAppearance(); profileFieldsLoaded = false; profileDialog.close();
+  if (currentAccount) sendPresenceHeartbeat();
   if ((bannerId !== oldBannerId || !bannerId) && oldBannerId) deleteBannerBlob(oldBannerId).catch(() => {});
   if ((!bannerId || bannerId !== oldBannerId) && oldBannerUrl && oldBannerUrl !== profileBannerUrl) URL.revokeObjectURL(oldBannerUrl);
   if (voiceRoom.joined) showToast('Perfil salvo. O nome na chamada muda na próxima entrada.');
   else showToast(currentAccount ? 'Perfil salvo na sua conta neste servidor local.' : 'Perfil salvo neste PC.');
 });
 function showHome() {
+  clearInterval(communityMessageRefreshTimer);
   clearInterval(dmRefreshTimer); clearInterval(friendsRefreshTimer); activeDmUser = null;
   currentView = 'empty'; currentCommunityId = null; activeConversationKey = null;
   voiceCallViewActive = false; document.querySelector('#voice-call-view').hidden = true; messageScroll.hidden = false;
@@ -2081,6 +2380,25 @@ async function sendMessage() {
     return;
   }
   if (currentView !== 'community') return;
+  const community = communities.find((item) => item.id === currentCommunityId);
+  if (currentAccount && cloudBackendEnabled() && community) {
+    input.disabled = true;
+    try {
+      if (!community.ownerId) await syncCloudCommunities();
+      const syncedCommunity = communities.find((item) => item.id === currentCommunityId);
+      if (!syncedCommunity?.ownerId) throw new Error('community_sync_pending');
+      const channel = document.querySelector('.channel.active')?.dataset.channel || 'geral';
+      const { message } = await accountRequest(`/communities/${encodeURIComponent(syncedCommunity.id)}/messages`, {
+        method: 'POST', body: JSON.stringify({ channelId: `text-${channel}`, text: value }),
+      });
+      input.value = '';
+      activeCloudMessageIds.add(message.id);
+      appendLocalConversationMessage(activeConversationKey, { ...message, isMe: true, time: displayTime(message.createdAt), color: 'self' });
+      scheduleTestBotReplies(testBotState.communities[currentCommunityId] ?? [], activeConversationKey);
+    } catch (error) { showToast(accountErrorMessage(error)); }
+    finally { input.disabled = false; input.focus(); }
+    return;
+  }
   const record = { sender: currentProfile.displayName, isMe: true, text: value, createdAt: Date.now(), time: displayTime(Date.now()), color: 'self' };
   const key = activeConversationKey;
   appendLocalConversationMessage(key, record);
@@ -2113,6 +2431,14 @@ function selectAccountMode(mode) {
 }
 document.querySelector('#account-login-tab').addEventListener('click', () => selectAccountMode('login'));
 document.querySelector('#account-register-tab').addEventListener('click', () => selectAccountMode('register'));
+document.querySelector('#account-voice-help-open').addEventListener('click', async () => {
+  try {
+    if (window.__TAURI__?.core?.invoke) await window.__TAURI__.core.invoke('open_metered_setup');
+    else window.open('https://www.metered.ca/tools/openrelay/', '_blank', 'noopener,noreferrer');
+  } catch {
+    showToast('Não foi possível abrir o site da Metered. Acesse metered.ca/tools/openrelay pelo navegador.');
+  }
+});
 document.querySelector('#account-open').addEventListener('click', () => {
   selectAccountMode(currentAccount ? 'login' : 'register');
   document.querySelector('#account-email').value = currentAccount?.email || '';
@@ -2147,9 +2473,14 @@ document.querySelector('#account-form').addEventListener('submit', async (event)
 });
 document.querySelector('#continue-guest').addEventListener('click', () => document.querySelector('#account-dialog').close());
 document.querySelector('#account-logout').addEventListener('click', async () => {
+  await sendPresenceHeartbeat(false);
   try { await accountRequest('/auth/logout', { method: 'POST', body: '{}' }); } catch {}
   localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+  communities = communities.filter((community) => !community.ownerId);
+  localStorage.setItem(communitiesStorageKey, JSON.stringify(communities));
+  if (currentView === 'community' && !communities.some((community) => community.id === currentCommunityId)) showHome();
   currentAccount = null; profileStorageKey = 'voxen.profile'; currentProfile = loadProfile();
+  cloudOwnedCommunityIds.clear(); clearTimeout(communitySyncTimer); clearInterval(communityMessageRefreshTimer);
   updateTestBotAccess();
   friendsState = { friends: [], incoming: [], outgoing: [] }; activeDmUser = null; clearInterval(dmRefreshTimer); clearInterval(friendsRefreshTimer);
   updateProfileAppearance(); renderDmList(); document.querySelector('#account-dialog').close();
@@ -2157,8 +2488,27 @@ document.querySelector('#account-logout').addEventListener('click', async () => 
   showToast('Você saiu da conta.');
 });
 restoreAccountSession().catch(() => {});
+gameActivityTimer = window.setInterval(refreshGameActivity, 12_000);
+gamePresenceRefreshTimer = window.setInterval(() => { if (currentAccount) refreshFriends(); }, 30_000);
+presenceHeartbeatTimer = window.setInterval(() => { if (currentAccount) sendPresenceHeartbeat(); }, 15_000);
+refreshGameActivity();
 
 window.addEventListener('beforeunload', () => {
   stopMicrophoneTest();
   voiceRoom.leave();
+  const token = localStorage.getItem(ACCOUNT_TOKEN_KEY);
+  if (token) {
+    fetch(`${ACCOUNT_API}/me/presence`, {
+      method: 'POST', keepalive: true,
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ online: false }),
+    }).catch(() => {});
+  }
+  if (token && gameActivity) {
+    fetch(`${ACCOUNT_API}/me/activity`, {
+      method: 'POST', keepalive: true,
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gameId: null }),
+    }).catch(() => {});
+  }
 });
