@@ -33,10 +33,11 @@ jobs:
           VOXEN_DOWNLOADS_REPO: Voxen-Downloads
           VOXEN_SERVER_BASE_URL: ${{ vars.VOXEN_SERVER_BASE_URL }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:VOXEN_SERVER_BASE_URL)) {
-            throw "Configure a variável VOXEN_SERVER_BASE_URL com o domínio HTTPS do servidor VOXEN antes de publicar uma versão."
+          $serverBaseUrl = $env:VOXEN_SERVER_BASE_URL
+          if ([string]::IsNullOrWhiteSpace($serverBaseUrl)) {
+            $serverBaseUrl = 'https://voxen-server.thiagopcosta16.workers.dev'
           }
-          $serverUri = [Uri]$env:VOXEN_SERVER_BASE_URL
+          $serverUri = [Uri]$serverBaseUrl
           if ($serverUri.Scheme -ne 'https' -or $serverUri.UserInfo -or $serverUri.Query -or $serverUri.Fragment -or $serverUri.AbsolutePath -notin @('', '/')) {
             throw "VOXEN_SERVER_BASE_URL deve ser apenas uma origem HTTPS, sem caminho, consulta ou credenciais."
           }
@@ -54,7 +55,7 @@ jobs:
           window.VOXEN_SERVER_CONFIG = Object.freeze({
             apiBase: '$httpsOrigin/api',
             signalingBase: '$wssOrigin/signal',
-            roomScopedSignaling: false,
+            roomScopedSignaling: true,
           });
           "@
           Set-Content -LiteralPath src/server-config.js -Value $serverConfig -Encoding utf8
