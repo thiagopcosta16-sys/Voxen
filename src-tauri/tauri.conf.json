@@ -13,6 +13,7 @@
         "title": "VOXEN",
         "width": 1440,
         "height": 900,
+        "decorations": false,
         "minWidth": 1024,
         "minHeight": 650,
         "center": true

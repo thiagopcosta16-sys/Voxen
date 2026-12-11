@@ -6,11 +6,18 @@
     <meta name="theme-color" content="#101114" />
     <meta name="description" content="VOXEN — comunidades e conversas por voz." />
     <title>VOXEN — Comunidades em voz alta</title>
-    <link rel="icon" href="assets/voxen-logo.png" />
+    <link rel="icon" href="assets/voxen-mark.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="styles.css" />
     <script src="server-config.js"></script>
   </head>
   <body>
+    <div class="window-drag-region" data-tauri-drag-region aria-hidden="true"></div>
+    <nav class="window-controls" aria-label="Controles da janela">
+      <button type="button" id="window-minimize" aria-label="Minimizar" title="Minimizar"></button>
+      <button type="button" id="window-maximize" aria-label="Maximizar" title="Maximizar"></button>
+      <button type="button" id="window-close" aria-label="Fechar" title="Fechar"></button>
+    </nav>
+    <div class="theme-wallpaper" id="theme-wallpaper" aria-hidden="true"></div>
     <main class="app-shell">
       <aside class="server-rail" aria-label="Comunidades">
         <button class="brand-mark" id="open-dms" aria-label="Mensagens diretas" title="Mensagens diretas"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A3.5 3.5 0 0 1 7.5 2h9A3.5 3.5 0 0 1 20 5.5v7a3.5 3.5 0 0 1-3.5 3.5H11l-5.5 4v-4.3A3.5 3.5 0 0 1 4 12.5z"/></svg></button>
@@ -50,7 +57,7 @@
         <div class="community-sidebar-empty" id="community-sidebar-empty">Suas comunidades aparecerão aqui. Use + para criar uma.</div>
 
         <div class="sidebar-bottom">
-          <div class="profile-block"><div class="avatar self profile-avatar-display" id="profile-avatar-small">V</div><div class="profile-copy"><strong id="profile-display-name">Você</strong><small id="profile-at-handle">@voxen</small><small id="profile-discriminator">#000000</small><small id="profile-account-status" hidden></small><small id="profile-private-bio" hidden></small><div id="profile-game-activity" hidden></div></div><button class="icon-button admin-tools-open" id="admin-tools-open" type="button" aria-label="Ferramentas de administração" title="Ferramentas de administração" hidden>⚒</button><button class="icon-button" id="audio-settings-open" aria-label="Abrir configurações de áudio e perfil" title="Configurações de áudio e perfil">⚙</button></div>
+          <div class="profile-block"><button class="avatar self profile-avatar-display" id="profile-avatar-small" type="button" aria-label="Abrir personalização do perfil" title="Personalizar perfil">V</button><div class="profile-copy"><strong id="profile-display-name">Você</strong><small id="profile-at-handle">@voxen</small><small id="profile-discriminator">#000000</small><small id="profile-account-status" hidden></small><small id="profile-private-bio" hidden></small><div id="profile-game-activity" hidden></div></div><button class="icon-button admin-tools-open" id="admin-tools-open" type="button" aria-label="Ferramentas de administração" title="Ferramentas de administração" hidden>⚒</button><button class="icon-button" id="audio-settings-open" aria-label="Abrir configurações de áudio e perfil" title="Configurações de áudio e perfil">⚙</button></div>
           <div class="voice-status hidden" id="voice-status"><span class="status-dot"></span><span><strong id="voice-status-title">Conectado à voz</strong><small id="voice-status-detail">Sala de voz</small></span><button id="disconnect-voice" aria-label="Desconectar da voz" title="Desconectar">×</button></div>
         </div>
       </aside>
@@ -61,10 +68,10 @@
         </header>
 
         <div class="chat-area">
-          <div class="message-scroll" id="message-scroll" role="log" aria-live="polite" aria-label="Histórico de mensagens"></div>
+          <div class="message-scroll" id="message-scroll" role="log" aria-live="polite" aria-label="Histórico de mensagens"><button class="load-older-messages" id="load-older-messages" type="button" hidden>Carregar mensagens anteriores</button></div>
           <section class="voice-call-view" id="voice-call-view" aria-label="Chamada de voz" hidden>
             <div class="voice-call-stage">
-              <div class="voice-call-heading"><div class="voice-call-mark">◖))</div><p class="eyebrow">CHAMADA DE VOZ</p><h2 id="voice-call-title">Canal de voz</h2><p id="voice-call-status">Escolha um canal de voz para começar.</p></div>
+              <div class="voice-call-heading"><p class="eyebrow">CHAMADA DE VOZ</p><h2 id="voice-call-title">Canal de voz</h2><p id="voice-call-status">Escolha um canal de voz para começar.</p></div>
               <div class="voice-screen-shares" id="voice-screen-shares" aria-label="Telas compartilhadas" hidden></div>
               <div class="voice-call-participants" id="voice-call-participants" aria-live="polite"></div>
               <div class="voice-call-empty" id="voice-call-empty" hidden>Ninguém conectado ainda.</div>
@@ -78,7 +85,7 @@
               <button class="call-control call-control-cancel" id="voice-call-cancel" type="button" hidden>Cancelar entrada</button>
             </footer>
           </section>
-          <div class="composer-wrap" id="composer-wrap" hidden><div class="composer"><input id="message-input" placeholder="Escreva uma mensagem" autocomplete="off" /><button class="send-button" id="send-button" aria-label="Enviar mensagem">↑</button></div><p class="composer-hint">Seja legal. Essa comunidade é de todo mundo.</p></div>
+          <div class="composer-wrap" id="composer-wrap" hidden><div class="replying-to" id="replying-to" hidden><span>Respondendo a <strong id="replying-to-name"></strong><small id="replying-to-text"></small></span><button id="cancel-reply" aria-label="Cancelar resposta">×</button></div><div class="composer"><textarea id="message-input" rows="1" placeholder="Escreva uma mensagem" autocomplete="off"></textarea><button class="send-button" id="send-button" aria-label="Enviar mensagem">↑</button></div><p class="composer-hint">Seja legal. Essa comunidade é de todo mundo.</p></div>
         </div>
       </section>
 
@@ -86,7 +93,7 @@
         <div class="members-title"><span id="members-title-text">VOXEN</span><button class="icon-button test-bot-add-button" id="test-bot-add-open" type="button" aria-label="Adicionar bot de teste" title="Adicionar bot de teste" hidden>+</button></div>
         <div class="member-group" id="member-group" hidden></div>
         <div class="voice-widget" id="voice-widget" hidden><div class="widget-heading"><span class="live-dot"></span><strong id="voice-widget-name">VOZ</strong><span class="widget-count" id="voice-widget-count">0</span></div><p id="voice-widget-summary">Sala de voz livre</p><div class="voice-people" id="voice-people"><span class="voice-empty">Ninguém na sala agora</span></div><div id="remote-audio" class="remote-audio" aria-hidden="true"></div><button class="widget-join" id="widget-join">Entrar na conversa <span>→</span></button></div>
-        <div class="brand-footer"><img src="assets/voxen-logo.png" alt="Logo VOXEN" /><span>VOXEN <small>conversas em outra frequência</small></span></div>
+        <div class="brand-footer"><img src="assets/voxen-mark.png" alt="Logo VOXEN" /><span>VOXEN <small>conversas em outra frequência</small></span></div>
       </aside>
     </main>
     <div class="server-context-menu" id="server-context-menu" role="menu" hidden>
@@ -161,6 +168,7 @@
       <div class="settings-tabs" role="tablist" aria-label="Seções das configurações">
         <button class="settings-tab active" id="settings-audio-tab" type="button" role="tab" aria-selected="true" aria-controls="settings-audio-panel">Áudio</button>
         <button class="settings-tab" id="settings-profile-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-profile-panel">Personalização</button>
+        <button class="settings-tab" id="settings-config-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-config-panel">Config</button>
       </div>
       <section class="settings-panel audio-settings-panel" id="settings-audio-panel" role="tabpanel" aria-labelledby="settings-audio-tab">
         <p class="eyebrow">VOZ · DISPOSITIVOS</p>
@@ -177,13 +185,29 @@
       <section class="settings-panel profile-settings-panel" id="settings-profile-panel" role="tabpanel" aria-labelledby="settings-profile-tab" hidden>
         <p class="eyebrow">PERFIL LOCAL</p>
         <p class="invite-description">Apelido, @, bio e foto sincronizam pela conta local do VOXEN. Sem login, os dados ficam neste PC. A data de nascimento continua privada.</p>
-        <button class="dialog-action secondary account-manage-button" id="account-open" type="button">Entrar ou gerenciar conta</button>
-        <fieldset class="presence-settings"><legend>Status de presença</legend><p>Escolha como sua presença aparece para seus amigos.</p><div class="presence-options" role="group" aria-label="Status de presença">
-          <button class="presence-option" type="button" data-presence-option="online" aria-pressed="true"><span class="presence-choice-dot online" aria-hidden="true"></span><span>Online</span></button>
-          <button class="presence-option" type="button" data-presence-option="dnd" aria-pressed="false"><span class="presence-choice-dot dnd" aria-hidden="true">−</span><span>Não perturbe</span></button>
-          <button class="presence-option" type="button" data-presence-option="idle" aria-pressed="false"><span class="presence-choice-dot idle" aria-hidden="true"></span><span>Ausente</span></button>
-          <button class="presence-option" type="button" data-presence-option="ghost" aria-pressed="false"><span class="presence-choice-dot ghost" aria-hidden="true"></span><span>Fantasma</span></button>
-        </div></fieldset>
+        <fieldset class="theme-settings">
+          <legend>Cor base</legend>
+          <p class="invite-dialog-note">Este tema só muda a aparência do VOXEN neste dispositivo; outras pessoas não veem suas cores ou seu fundo.</p>
+          <div class="theme-options" role="group" aria-label="Tema de cores">
+            <button class="theme-option" type="button" data-color-theme="neptune" aria-pressed="false"><span class="theme-swatch neptune-swatch" aria-hidden="true"></span><span><strong>Neptune</strong><small>Ciano</small></span></button>
+            <button class="theme-option" type="button" data-color-theme="galact" aria-pressed="true"><span class="theme-swatch galact-swatch" aria-hidden="true"></span><span><strong>Galact</strong><small>Roxo · padrão</small></span></button>
+            <button class="theme-option" type="button" data-color-theme="cute" aria-pressed="false"><span class="theme-swatch cute-swatch" aria-hidden="true"></span><span><strong>Cute</strong><small>Branco e rosa</small></span></button>
+            <button class="theme-option" type="button" data-color-theme="custom" aria-pressed="false"><span class="theme-swatch custom-swatch" aria-hidden="true">＋</span><span><strong>Personalizado</strong><small>Suas cores e fundo</small></span></button>
+          </div>
+          <div class="custom-theme-settings" id="custom-theme-settings" hidden>
+            <div class="theme-color-controls">
+              <label for="theme-base-color">Tom base do layout<input id="theme-base-color" type="color" value="#22202a" /></label>
+              <label for="theme-accent-color">Cor de destaque<input id="theme-accent-color" type="color" value="#ad91ff" /></label>
+            </div>
+            <p class="invite-dialog-note">Camadas escuras suaves derivadas da cor base ajudam a manter nomes, fotos e mensagens legíveis.</p>
+            <label for="theme-background-input">Fundo personalizado · foto, GIF ou vídeo</label>
+            <p class="invite-dialog-note">PNG/JPG/WebP/GIF ou MP4/WebM, até 40 MB. O arquivo fica só neste dispositivo, com degradê escuro para proteger o contraste.</p>
+            <div class="theme-background-preview" id="theme-background-preview"><span>Prévia do fundo</span></div>
+            <input id="theme-background-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm" />
+            <button class="text-button" id="clear-theme-background" type="button">Remover fundo personalizado</button>
+            <button class="dialog-action theme-apply-button" id="apply-custom-theme" type="button">Aplicar personalização</button>
+          </div>
+        </fieldset>
         <div class="profile-image-row"><div class="image-preview profile-image-preview" id="profile-image-preview">V</div><div><label for="profile-image-input">Foto de perfil</label><input id="profile-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" /><button class="text-button" id="clear-profile-image" type="button">Remover foto</button></div></div>
         <div class="media-adjust-controls" aria-label="Ajustar foto de perfil">
           <label for="profile-avatar-zoom">Zoom <output id="profile-avatar-zoom-value">100%</output></label><input id="profile-avatar-zoom" type="range" min="50" max="200" value="100" />
@@ -214,6 +238,38 @@
         <label for="profile-bio-input">Bio</label><textarea class="form-input profile-bio" id="profile-bio-input" maxlength="160" placeholder="Conte um pouco sobre você"></textarea>
         <div class="server-nickname-field" id="server-nickname-field" hidden><label for="server-nickname-input">Apelido nesta comunidade <small>· opcional</small></label><input class="form-input" id="server-nickname-input" maxlength="32" placeholder="Usar apelido do perfil" /></div>
         <div class="dialog-actions"><button class="dialog-action" id="save-profile" type="button">Salvar perfil</button></div>
+      </section>
+      <section class="settings-panel config-settings-panel" id="settings-config-panel" role="tabpanel" aria-labelledby="settings-config-tab" hidden>
+        <p class="eyebrow">CONTA E PREFERÊNCIAS</p>
+        <p class="invite-description">Gerencie sua conta e outras opções gerais do VOXEN.</p>
+        <button class="dialog-action secondary account-manage-button" id="account-open" type="button">Entrar ou criar conta</button>
+        <div class="account-config-fields" id="account-config-fields" hidden>
+          <div class="account-security-row">
+            <span><small>Conta · e-mail</small><strong id="settings-account-email">••••••••••••</strong></span>
+            <button class="account-visibility-button" id="toggle-account-email" type="button" aria-label="Mostrar e-mail" title="Mostrar e-mail">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.7"/></svg>
+            </button>
+          </div>
+          <div class="account-security-row">
+            <span><small>Senha</small><strong aria-label="Senha oculta">••••••••••••</strong></span>
+            <button class="dialog-action secondary" id="change-password-open" type="button">Alterar senha</button>
+          </div>
+          <div class="password-change-panel" id="password-change-panel" hidden>
+            <label for="current-password-input">Senha atual</label><input class="form-input" id="current-password-input" type="password" autocomplete="current-password" maxlength="128" />
+            <label for="new-password-input">Nova senha</label><input class="form-input" id="new-password-input" type="password" autocomplete="new-password" minlength="8" maxlength="128" />
+            <label for="confirm-password-input">Confirmar nova senha</label><input class="form-input" id="confirm-password-input" type="password" autocomplete="new-password" minlength="8" maxlength="128" />
+            <p class="invite-dialog-note" id="password-change-feedback" role="status" aria-live="polite" hidden></p>
+            <div class="dialog-actions"><button class="dialog-action secondary" id="cancel-password-change" type="button">Cancelar</button><button class="dialog-action" id="save-password-change" type="button">Salvar senha</button></div>
+          </div>
+          <p class="invite-dialog-note password-recovery-note">Esqueceu sua senha? A recuperação por e-mail ainda não está disponível; fale com o suporte do VOXEN para recuperar o acesso.</p>
+          <button class="text-button account-logout" id="account-logout" type="button" hidden>Sair desta conta</button>
+        </div>
+        <fieldset class="presence-settings"><legend>Status de presença</legend><p>Escolha como sua presença aparece para seus amigos.</p><div class="presence-options" role="group" aria-label="Status de presença">
+          <button class="presence-option" type="button" data-presence-option="online" aria-pressed="true"><span class="presence-choice-dot online" aria-hidden="true"></span><span>Online</span></button>
+          <button class="presence-option" type="button" data-presence-option="dnd" aria-pressed="false"><span class="presence-choice-dot dnd" aria-hidden="true">−</span><span>Não perturbe</span></button>
+          <button class="presence-option" type="button" data-presence-option="idle" aria-pressed="false"><span class="presence-choice-dot idle" aria-hidden="true"></span><span>Ausente</span></button>
+          <button class="presence-option" type="button" data-presence-option="ghost" aria-pressed="false"><span class="presence-choice-dot ghost" aria-hidden="true"></span><span>Fantasma</span></button>
+        </div></fieldset>
       </section>
     </dialog>
     <dialog class="invite-dialog customize-community-dialog" id="community-dialog" aria-labelledby="community-dialog-title">
@@ -257,7 +313,6 @@
         <label for="account-password">Senha <small id="account-password-hint">· mínimo de 8 caracteres</small></label><input class="form-input" id="account-password" type="password" minlength="8" maxlength="128" autocomplete="current-password" required />
         <p class="account-feedback" id="account-feedback" role="alert" aria-live="polite" hidden></p>
         <div class="dialog-actions account-actions"><button class="dialog-action secondary" id="continue-guest" type="button">Continuar sem conta</button><button class="dialog-action" id="account-submit" type="submit">Entrar</button></div>
-        <button class="text-button account-logout" id="account-logout" type="button" hidden>Sair desta conta</button>
       </form>
       <section class="account-voice-help" aria-label="Configuração de chamadas de voz">
         <strong>Configurar chamadas de voz</strong>
@@ -299,6 +354,38 @@
       <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar perfil">×</button></form>
       <div id="profile-detail-content"></div>
     </dialog>
+    <dialog class="invite-dialog message-action-dialog" id="message-edit-dialog" aria-labelledby="message-edit-title">
+      <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar edição">×</button></form>
+      <p class="eyebrow">MENSAGEM</p><h2 id="message-edit-title">Editar mensagem</h2>
+      <label for="message-edit-input">Texto</label><textarea class="form-input" id="message-edit-input" maxlength="4000" rows="5"></textarea>
+      <div class="dialog-actions"><button class="dialog-action secondary" id="message-edit-cancel" type="button">Cancelar</button><button class="dialog-action" id="message-edit-save" type="button">Salvar</button></div>
+    </dialog>
+    <dialog class="invite-dialog message-action-dialog" id="message-delete-dialog" aria-labelledby="message-delete-title">
+      <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar confirmação">×</button></form>
+      <p class="eyebrow">MENSAGEM</p><h2 id="message-delete-title">Apagar mensagem?</h2>
+      <p class="invite-description">Essa ação remove a mensagem para todos nesta conversa.</p>
+      <div class="dialog-actions"><button class="dialog-action secondary" id="message-delete-cancel" type="button">Cancelar</button><button class="dialog-action danger-button" id="message-delete-confirm" type="button">Apagar</button></div>
+    </dialog>
+    <dialog class="invite-dialog message-action-dialog" id="message-share-dialog" aria-labelledby="message-share-title">
+      <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar compartilhamento">×</button></form>
+      <p class="eyebrow">COMPARTILHAR</p><h2 id="message-share-title">Enviar mensagem para um amigo</h2>
+      <label for="message-share-friend">Amigo</label><select class="audio-device-select" id="message-share-friend"></select>
+      <div class="dialog-actions"><button class="dialog-action secondary" id="message-share-cancel" type="button">Cancelar</button><button class="dialog-action" id="message-share-send" type="button">Compartilhar</button></div>
+    </dialog>
+    <dialog class="invite-dialog message-action-dialog report-dialog" id="report-dialog" aria-labelledby="report-title">
+      <form method="dialog" class="invite-dialog-close"><button class="icon-button" aria-label="Fechar denúncia">×</button></form>
+      <p class="eyebrow">SEGURANÇA</p><h2 id="report-title">Denunciar</h2>
+      <p class="invite-description" id="report-target-label"></p>
+      <label for="report-reason">Motivo</label>
+      <select class="audio-device-select" id="report-reason">
+        <option value="abuse">Abuso</option><option value="spam">Spam</option><option value="bullying">Bullying pesado</option>
+        <option value="threats">Ameaças</option><option value="harassment">Assédio</option><option value="other">Outros</option>
+      </select>
+      <label for="report-details">Detalhes (opcional)</label><textarea class="form-input" id="report-details" maxlength="1000" rows="4" placeholder="Conte brevemente o que aconteceu"></textarea>
+      <p class="invite-dialog-note">A denúncia será registrada para análise.</p>
+      <div class="dialog-actions"><button class="dialog-action secondary" id="report-cancel" type="button">Cancelar</button><button class="dialog-action danger-button" id="report-submit" type="button">Enviar denúncia</button></div>
+    </dialog>
+    <div id="message-context-menu" class="message-context-menu" role="menu" hidden></div>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script type="module" src="app.js"></script>
   </body>

@@ -19,7 +19,7 @@ const httpAllowedOrigins = new Set([...allowedOrigins, 'http://127.0.0.1:1430', 
 const rooms = new Map();
 const accountStorePath = process.env.VOXEN_ACCOUNT_STORE
   ?? join(dirname(fileURLToPath(import.meta.url)), 'data', 'accounts.json');
-let accountStore = { ownerId: null, users: [], sessions: {}, friendRequests: [], messages: [] };
+let accountStore = { ownerId: null, users: [], sessions: {}, friendRequests: [], messages: [], dmReads: [], messageReactions: [], reports: [], readTrackingStartedAt: Date.now() };
 const gameActivities = new Map();
 const livePresence = new Map();
 let persistenceQueue = Promise.resolve();
@@ -32,7 +32,12 @@ const accountStoreReady = (async () => {
       sessions: saved.sessions && typeof saved.sessions === 'object' ? saved.sessions : {},
       friendRequests: Array.isArray(saved.friendRequests) ? saved.friendRequests : [],
       messages: Array.isArray(saved.messages) ? saved.messages : [],
+      dmReads: Array.isArray(saved.dmReads) ? saved.dmReads : [],
+      messageReactions: Array.isArray(saved.messageReactions) ? saved.messageReactions : [],
+      reports: Array.isArray(saved.reports) ? saved.reports : [],
+      readTrackingStartedAt: Number.isSafeInteger(saved.readTrackingStartedAt) ? saved.readTrackingStartedAt : Date.now(),
     };
+    if (!Number.isSafeInteger(saved.readTrackingStartedAt)) await saveAccountStore();
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
@@ -78,6 +83,16 @@ function sendJson(response, status, data) {
   response.end(JSON.stringify(data));
 }
 function apiError(status, message) { const error = new Error(message); error.status = status; return error; }
+function readMessagePage(url) {
+  const parsedLimit = Number(url.searchParams.get('limit') ?? 50);
+  const limit = Number.isInteger(parsedLimit) ? Math.min(100, Math.max(1, parsedLimit)) : 50;
+  const rawBefore = url.searchParams.get('before');
+  const beforeId = String(url.searchParams.get('beforeId') ?? '');
+  if (!rawBefore && !beforeId) return { limit, before: 0, beforeId: '' };
+  const before = Number(rawBefore);
+  if (!Number.isSafeInteger(before) || before < 0 || !/^[\da-f-]{36}$/i.test(beforeId)) throw apiError(400, 'invalid_message_cursor');
+  return { limit, before, beforeId };
+}
 async function readJson(request) {
   let body = '';
   for await (const chunk of request) {
@@ -180,6 +195,15 @@ function findUserByFriendQuery(query) {
 function pendingRequestBetween(fromId, toId) {
   return accountStore.friendRequests.find((item) => item.status === 'pending' && item.fromId === fromId && item.toId === toId);
 }
+const REACTION_EMOJIS = new Set(['👍','❤️','😂','😮','😢','🎉']);
+const REPORT_REASONS = new Set(['abuse','spam','bullying','threats','harassment','other']);
+function reactionsForMessage(messageId, userId) {
+  const rows = accountStore.messageReactions.filter((reaction) => reaction.messageId === messageId);
+  return [...new Set(rows.map((reaction) => reaction.emoji))].map((emoji) => ({
+    emoji, count: rows.filter((reaction) => reaction.emoji === emoji).length,
+    reacted: rows.some((reaction) => reaction.userId === userId && reaction.emoji === emoji),
+  }));
+}
 async function handleAccountApi(request, response, url) {
   const origin = request.headers.origin;
   if (origin && !httpAllowedOrigins.has(origin)) return sendJson(response, 403, { error: 'origin_not_allowed' });
@@ -241,6 +265,18 @@ async function handleAccountApi(request, response, url) {
     return sendJson(response, 200, { ok: true });
   }
   if (!user) throw apiError(401, 'login_required');
+  if (request.method === 'POST' && path === '/api/auth/password') {
+    const currentPassword = String(body.currentPassword ?? '');
+    const newPassword = String(body.newPassword ?? '');
+    if (!currentPassword) throw apiError(401, 'invalid_current_password');
+    if (!passwordMatches(currentPassword, user)) throw apiError(401, 'invalid_current_password');
+    if (newPassword.length < 8 || newPassword.length > 128) throw apiError(400, 'invalid_password');
+    const credentials = hashPassword(newPassword);
+    user.passwordSalt = credentials.salt;
+    user.passwordHash = credentials.passwordHash;
+    await saveAccountStore();
+    return sendJson(response, 200, { ok: true });
+  }
 
   if (path.startsWith('/api/admin/')) {
     if (user.id !== accountStore.ownerId) throw apiError(403, 'admin_required');
@@ -324,7 +360,13 @@ async function handleAccountApi(request, response, url) {
       .map((item) => ({ id: item.id, user: publicUser(accountStore.users.find((entry) => entry.id === item.fromId)) })).filter((item) => item.user);
     const outgoing = accountStore.friendRequests.filter((item) => item.fromId === user.id && item.status === 'pending')
       .map((item) => ({ id: item.id, user: publicUser(accountStore.users.find((entry) => entry.id === item.toId)) })).filter((item) => item.user);
-    const friends = (user.friends ?? []).map((id) => accountStore.users.find((entry) => entry.id === id)).filter(Boolean).map((item) => publicUser(item, false, false, true, true));
+    const friends = (user.friends ?? []).map((id) => accountStore.users.find((entry) => entry.id === id)).filter(Boolean).map((item) => {
+      const read = accountStore.dmReads.find((entry) => entry.userId === user.id && entry.friendId === item.id);
+      const unreadCount = accountStore.messages.filter((message) => message.fromId === item.id && message.toId === user.id
+        && (read ? message.createdAt > read.lastReadAt || (message.createdAt === read.lastReadAt && message.id > read.lastReadMessageId)
+          : message.createdAt >= accountStore.readTrackingStartedAt)).length;
+      return { ...publicUser(item, false, false, true, true), unreadCount };
+    });
     return sendJson(response, 200, { friends, incoming, outgoing });
   }
   if (request.method === 'POST' && path === '/api/friends/request') {
@@ -364,20 +406,117 @@ async function handleAccountApi(request, response, url) {
   if (request.method === 'GET' && path === '/api/dms') {
     const other = accountStore.users.find((item) => item.id === url.searchParams.get('with'));
     if (!other || !areFriends(user, other)) throw apiError(403, 'friendship_required');
-    const messages = accountStore.messages.filter((item) =>
+    const page = readMessagePage(url);
+    const conversation = accountStore.messages.filter((item) =>
       (item.fromId === user.id && item.toId === other.id) || (item.fromId === other.id && item.toId === user.id))
-      .slice(-500).map((item) => ({ ...item, sender: publicUser(accountStore.users.find((entry) => entry.id === item.fromId)) }));
-    return sendJson(response, 200, { messages });
+      .sort((first, second) => first.createdAt - second.createdAt || first.id.localeCompare(second.id));
+    const eligible = page.beforeId ? conversation.filter((item) => item.createdAt < page.before || (item.createdAt === page.before && item.id < page.beforeId)) : conversation;
+    const selected = eligible.slice(-(page.limit + 1));
+    const hasMore = selected.length > page.limit;
+    const rows = selected.slice(-page.limit);
+    const messages = rows.map((item) => ({ ...item, reactions: reactionsForMessage(item.id, user.id), sender: publicUser(accountStore.users.find((entry) => entry.id === item.fromId)),
+      ...(item.replyToId ? { replyTo: (() => { const quoted = conversation.find((candidate) => candidate.id === item.replyToId); return quoted ? { id: quoted.id, text: quoted.text, sender: accountStore.users.find((entry) => entry.id === quoted.fromId)?.displayName || 'Mensagem' } : null; })() } : {}) }));
+    const oldest = rows[0];
+    return sendJson(response, 200, { messages, hasMore, nextCursor: oldest ? { before: oldest.createdAt, beforeId: oldest.id } : null });
   }
   if (request.method === 'POST' && path === '/api/dms') {
     const other = accountStore.users.find((item) => item.id === body.to);
     const text = String(body.text ?? '').trim();
     if (!other || !areFriends(user, other)) throw apiError(403, 'friendship_required');
     if (!text || text.length > 4000) throw apiError(400, 'invalid_message');
-    const message = { id: randomUUID(), fromId: user.id, toId: other.id, text, createdAt: Date.now() };
-    accountStore.messages.push(message);
+    const requestedId = String(body.id ?? '').toLowerCase();
+    const messageId = requestedId || randomUUID();
+    if (!/^[\da-f-]{36}$/i.test(messageId)) throw apiError(400, 'invalid_message_id');
+    const replyToId = String(body.replyToId ?? '') || null;
+    if (replyToId && !accountStore.messages.some((item) => item.id === replyToId && ((item.fromId === user.id && item.toId === other.id) || (item.fromId === other.id && item.toId === user.id)))) throw apiError(400, 'invalid_reply_target');
+    let message = accountStore.messages.find((item) => item.id === messageId);
+    if (message) {
+      if (message.fromId !== user.id || message.toId !== other.id || message.text !== text) throw apiError(409, 'message_id_conflict');
+    } else {
+      message = { id: messageId, fromId: user.id, toId: other.id, text, replyToId, createdAt: Date.now() };
+      accountStore.messages.push(message);
+      await saveAccountStore();
+    }
+    sendChatEvent([user.id, other.id], { type: 'dm-message', fromId: user.id, toId: other.id, messageId: message.id });
+    const quoted = replyToId && accountStore.messages.find((item) => item.id === replyToId);
+    return sendJson(response, requestedId ? 200 : 201, { message: { ...message,
+      ...(quoted ? { replyTo: { id: quoted.id, text: quoted.text, sender: accountStore.users.find((entry) => entry.id === quoted.fromId)?.displayName || 'Mensagem' } } : {}), sender: publicUser(user) } });
+  }
+  if (request.method === 'POST' && path === '/api/dms/read') {
+    const friendId = String(body.with ?? '');
+    const friend = accountStore.users.find((item) => item.id === friendId);
+    if (!friend || !areFriends(user, friend)) throw apiError(403, 'friendship_required');
+    const message = body.messageId
+      ? accountStore.messages.find((item) => item.id === String(body.messageId) && item.fromId === friend.id && item.toId === user.id)
+      : accountStore.messages.filter((item) => item.fromId === friend.id && item.toId === user.id)
+        .sort((first, second) => second.createdAt - first.createdAt || second.id.localeCompare(first.id))[0];
+    if (message) {
+      let read = accountStore.dmReads.find((item) => item.userId === user.id && item.friendId === friend.id);
+      if (!read) { read = { userId: user.id, friendId: friend.id, lastReadAt: message.createdAt, lastReadMessageId: message.id }; accountStore.dmReads.push(read); }
+      else if (message.createdAt > read.lastReadAt || (message.createdAt === read.lastReadAt && message.id > read.lastReadMessageId)) {
+        read.lastReadAt = message.createdAt; read.lastReadMessageId = message.id;
+      }
+      await saveAccountStore();
+    }
+    return sendJson(response, 200, { ok: true });
+  }
+  if (request.method === 'POST' && path === '/api/dms/reactions') {
+    const friendId = String(body.with ?? '');
+    const messageId = String(body.messageId ?? '');
+    const emoji = String(body.emoji ?? '');
+    const friend = accountStore.users.find((item) => item.id === friendId);
+    const message = accountStore.messages.find((item) => item.id === messageId && ((item.fromId === user.id && item.toId === friendId) || (item.fromId === friendId && item.toId === user.id)));
+    if (!friend || !areFriends(user, friend) || !message) throw apiError(404, 'message_not_found');
+    if (!REACTION_EMOJIS.has(emoji)) throw apiError(400, 'invalid_reaction');
+    const index = accountStore.messageReactions.findIndex((item) => item.messageId === messageId && item.userId === user.id && item.emoji === emoji);
+    if (index >= 0) accountStore.messageReactions.splice(index, 1);
+    else accountStore.messageReactions.push({ messageId, userId: user.id, emoji, createdAt: Date.now() });
     await saveAccountStore();
-    return sendJson(response, 201, { message: { ...message, sender: publicUser(user) } });
+    return sendJson(response, 200, { reactions: reactionsForMessage(messageId, user.id) });
+  }
+  if (request.method === 'POST' && path === '/api/dms/edit') {
+    const friendId = String(body.with ?? '');
+    const friend = accountStore.users.find((item) => item.id === friendId);
+    const message = accountStore.messages.find((item) => item.id === String(body.messageId ?? '') && item.fromId === user.id && item.toId === friendId);
+    const text = String(body.text ?? '').trim();
+    if (!friend || !areFriends(user, friend)) throw apiError(403, 'friendship_required');
+    if (!message) throw apiError(404, 'message_not_found');
+    if (!text || text.length > 4000) throw apiError(400, 'invalid_message');
+    message.text = text; message.editedAt = Date.now();
+    await saveAccountStore();
+    sendChatEvent([user.id, friend.id], { type: 'dm-message', fromId: user.id, toId: friend.id, messageId: message.id });
+    return sendJson(response, 200, { ok: true, editedAt: message.editedAt });
+  }
+  if (request.method === 'POST' && path === '/api/dms/delete') {
+    const friendId = String(body.with ?? '');
+    const friend = accountStore.users.find((item) => item.id === friendId);
+    const messageId = String(body.messageId ?? '');
+    const message = accountStore.messages.find((item) => item.id === messageId && item.fromId === user.id && item.toId === friendId);
+    if (!friend || !areFriends(user, friend)) throw apiError(403, 'friendship_required');
+    if (!message) throw apiError(404, 'message_not_found');
+    accountStore.messages = accountStore.messages.filter((item) => item.id !== messageId);
+    accountStore.messageReactions = accountStore.messageReactions.filter((item) => item.messageId !== messageId);
+    await saveAccountStore();
+    sendChatEvent([user.id, friend.id], { type: 'dm-message', fromId: user.id, toId: friend.id, messageId });
+    return sendJson(response, 200, { ok: true });
+  }
+  if (request.method === 'POST' && path === '/api/reports') {
+    const targetUserId = String(body.targetUserId ?? '');
+    const messageId = String(body.messageId ?? '') || null;
+    const reason = String(body.reason ?? '');
+    const details = String(body.details ?? '').trim();
+    const target = accountStore.users.find((item) => item.id === targetUserId);
+    if (!target || targetUserId === user.id) throw apiError(400, 'invalid_report_target');
+    if (!REPORT_REASONS.has(reason)) throw apiError(400, 'invalid_report_reason');
+    if (details.length > 1000) throw apiError(400, 'report_details_too_long');
+    if (!areFriends(user, target)) throw apiError(403, 'report_context_forbidden');
+    if (messageId && !accountStore.messages.some((item) => item.id === messageId && item.fromId === targetUserId && item.toId === user.id)) throw apiError(400, 'invalid_report_context');
+    const now = Date.now();
+    if (accountStore.reports.filter((report) => report.reporterId === user.id && report.createdAt > now - 60 * 60 * 1000).length >= 10) throw apiError(429, 'report_rate_limited');
+    const reportId = randomUUID();
+    accountStore.reports.push({ id: reportId, reporterId: user.id, targetUserId, messageId, communityId: null, channelId: null, reason, details, status: 'open', createdAt: now });
+    await saveAccountStore();
+    return sendJson(response, 201, { ok: true, reportId });
   }
   throw apiError(404, 'not_found');
 }
@@ -395,11 +534,58 @@ const httpServer = createServer((request, response) => {
   response.end('Not found');
 });
 const server = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+const chatServer = new WebSocketServer({ noServer: true, maxPayload: 4096 });
+const chatSockets = new Map();
+
+function sendChatEvent(userIds, event) {
+  for (const userId of new Set(userIds)) {
+    for (const socket of chatSockets.get(userId) ?? []) {
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(event));
+    }
+  }
+}
+
+chatServer.on('connection', (socket) => {
+  socket.chatUserId = null;
+  socket.on('message', (raw) => {
+    let message;
+    try { message = JSON.parse(raw.toString()); } catch { socket.close(1008, 'invalid message'); return; }
+    if (raw.length > 4096) { socket.close(1008, 'invalid message'); return; }
+    if (!socket.chatUserId) {
+      const token = String(message.token ?? '').toLowerCase();
+      const userId = accountStore.sessions[token];
+      const user = accountStore.users.find((item) => item.id === userId && !item.banned);
+      if (message.type !== 'auth' || !user || user.id !== socket.requestedChatUserId) { socket.close(1008, 'unauthorized'); return; }
+      socket.chatUserId = user.id;
+      if (!chatSockets.has(user.id)) chatSockets.set(user.id, new Set());
+      chatSockets.get(user.id).add(socket);
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ready' }));
+    }
+  });
+  socket.on('close', () => {
+    const peers = chatSockets.get(socket.chatUserId);
+    peers?.delete(socket);
+    if (peers?.size === 0) chatSockets.delete(socket.chatUserId);
+  });
+});
 
 httpServer.on('upgrade', (request, socket, head) => {
   const pathname = request.url?.split('?')[0] ?? '/';
   const origin = request.headers.origin;
-  if (pathname !== '/signal' || (origin && !allowedOrigins.has(origin))) {
+  if (origin && !allowedOrigins.has(origin)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  const chatMatch = pathname.match(/^\/chat\/([\da-f-]{36})$/i);
+  if (chatMatch) {
+    chatServer.handleUpgrade(request, socket, head, (webSocket) => {
+      webSocket.requestedChatUserId = chatMatch[1];
+      chatServer.emit('connection', webSocket, request);
+    });
+    return;
+  }
+  if (pathname !== '/signal') {
     socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;

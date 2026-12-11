@@ -44,6 +44,26 @@ async function readJson(request) {
   catch { throw apiError(400, 'invalid_json'); }
 }
 
+function readMessagePage(url) {
+  const parsedLimit = Number(url.searchParams.get('limit') ?? 50);
+  const limit = Number.isInteger(parsedLimit) ? Math.min(100, Math.max(1, parsedLimit)) : 50;
+  const rawBefore = url.searchParams.get('before');
+  const beforeId = String(url.searchParams.get('beforeId') ?? '');
+  if (!rawBefore && !beforeId) return { limit, before: 0, beforeId: '' };
+  const before = Number(rawBefore);
+  if (!Number.isSafeInteger(before) || before < 0 || !/^[\da-f-]{36}$/i.test(beforeId)) throw apiError(400, 'invalid_message_cursor');
+  return { limit, before, beforeId };
+}
+
+async function publishConversationEvent(env, userIds, event) {
+  await Promise.allSettled([...new Set(userIds)].map((userId) => {
+    const id = env.CONVERSATIONS.idFromName(userId);
+    return env.CONVERSATIONS.get(id).fetch('https://conversation/notify', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(event),
+    });
+  }));
+}
+
 function hex(bytes) {
   return [...new Uint8Array(bytes)].map((value) => value.toString(16).padStart(2, '0')).join('');
 }
@@ -168,6 +188,33 @@ async function queryUserByFriendQuery(query, env) {
 async function areFriends(firstId, secondId, env) {
   return Boolean(await env.DB.prepare('SELECT 1 FROM friendships WHERE user_id=? AND friend_id=?')
     .bind(firstId, secondId).first());
+}
+
+async function getDmReply(messageId, firstId, secondId, env) {
+  const row = await env.DB.prepare(`SELECT m.id,m.body,u.display_name FROM dm_messages m JOIN users u ON u.id=m.from_id
+    WHERE m.id=? AND ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))`)
+    .bind(messageId, firstId, secondId, secondId, firstId).first();
+  return row ? { id: row.id, text: row.body, sender: row.display_name } : null;
+}
+
+const REACTION_EMOJIS = new Set(['👍','❤️','😂','😮','😢','🎉']);
+const REPORT_REASONS = new Set(['abuse','spam','bullying','threats','harassment','other']);
+async function loadMessageReactions(messageIds, userId, env) {
+  const result = Object.fromEntries(messageIds.map((id) => [id, []]));
+  if (!messageIds.length) return result;
+  const placeholders = messageIds.map(() => '?').join(',');
+  const rows = await env.DB.prepare(`SELECT message_id,emoji,COUNT(*) AS count,SUM(CASE WHEN user_id=? THEN 1 ELSE 0 END) AS mine
+    FROM message_reactions WHERE message_id IN (${placeholders}) GROUP BY message_id,emoji`)
+    .bind(userId, ...messageIds).all();
+  rows.results.forEach((row) => result[row.message_id]?.push({ emoji: row.emoji, count: Number(row.count), reacted: Number(row.mine) > 0 }));
+  return result;
+}
+async function toggleMessageReaction(messageId, userId, emoji, now, env) {
+  if (!REACTION_EMOJIS.has(emoji)) throw apiError(400, 'invalid_reaction');
+  const existing = await env.DB.prepare('SELECT 1 FROM message_reactions WHERE message_id=? AND user_id=? AND emoji=?').bind(messageId, userId, emoji).first();
+  if (existing) await env.DB.prepare('DELETE FROM message_reactions WHERE message_id=? AND user_id=? AND emoji=?').bind(messageId, userId, emoji).run();
+  else await env.DB.prepare('INSERT INTO message_reactions(message_id,user_id,emoji,created_at) VALUES(?,?,?,?)').bind(messageId, userId, emoji, now).run();
+  return (await loadMessageReactions([messageId], userId, env))[messageId];
 }
 
 async function communitySnapshot(communityId, env) {
@@ -317,6 +364,20 @@ async function routeApi(request, env, url, cors) {
   if (user.banned) throw apiError(403, 'account_banned');
   const creator = await creatorId(env);
 
+  if (method === 'POST' && path === '/api/auth/password') {
+    const currentPassword = String(body.currentPassword ?? '');
+    const newPassword = String(body.newPassword ?? '');
+    if (!currentPassword) throw apiError(401, 'invalid_current_password');
+    if (user.password_algorithm !== 'pbkdf2-sha256') throw apiError(401, 'invalid_current_password');
+    const actual = await hashPassword(currentPassword, user.password_salt);
+    if (!constantTimeEqual(actual.hash, user.password_hash)) throw apiError(401, 'invalid_current_password');
+    if (newPassword.length < 8 || newPassword.length > 128) throw apiError(400, 'invalid_password');
+    const credentials = await hashPassword(newPassword);
+    await env.DB.prepare("UPDATE users SET password_salt=?,password_hash=?,password_algorithm='pbkdf2-sha256' WHERE id=?")
+      .bind(credentials.salt, credentials.hash, user.id).run();
+    return json({ ok: true }, 200, cors);
+  }
+
   if (path.startsWith('/api/admin/')) {
     if (user.id !== creator) throw apiError(403, 'admin_required');
     if (method === 'GET' && path === '/api/admin/users') {
@@ -413,8 +474,15 @@ async function routeApi(request, env, url, cors) {
       incoming: incoming.results.map((item) => ({ id: item.id, user: publicUser(item, creator) })),
       outgoing: outgoing.results.map((item) => ({ id: item.id, user: publicUser(item, creator) })),
       friends: await Promise.all(friendRows.results.map(async (item) => {
-        const [activity, presence] = await Promise.all([liveGameActivity(item.id, env), getPresence(item.id, env)]);
-        return publicUser(item, creator, false, false, activity, presence);
+        const [activity, presence, unread] = await Promise.all([
+          liveGameActivity(item.id, env), getPresence(item.id, env),
+          env.DB.prepare(`SELECT COUNT(*) AS count FROM dm_messages m LEFT JOIN dm_read_state r
+            ON r.user_id=? AND r.friend_id=? WHERE m.from_id=? AND m.to_id=?
+            AND ((r.user_id IS NULL AND m.created_at >= (SELECT CAST(value AS INTEGER) FROM app_meta WHERE key='conversation_read_tracking_started_at'))
+              OR (r.user_id IS NOT NULL AND (m.created_at>r.last_read_at OR (m.created_at=r.last_read_at AND m.id>r.last_read_message_id))))`)
+            .bind(user.id, item.id, item.id, user.id).first(),
+        ]);
+        return { ...publicUser(item, creator, false, false, activity, presence), unreadCount: Number(unread?.count ?? 0) };
       })),
     }, 200, cors);
   }
@@ -463,13 +531,23 @@ async function routeApi(request, env, url, cors) {
     const otherId = url.searchParams.get('with') ?? '';
     const other = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(otherId).first();
     if (!other || !(await areFriends(user.id, other.id, env))) throw apiError(403, 'friendship_required');
-    const messages = await env.DB.prepare(`SELECT * FROM dm_messages WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?) ORDER BY created_at DESC LIMIT 500`)
-      .bind(user.id, other.id, other.id, user.id).all();
-    const rows = messages.results.reverse();
-    return json({ messages: rows.map((item) => ({
-      id: item.id, fromId: item.from_id, toId: item.to_id, text: item.body, createdAt: item.created_at,
+    const page = readMessagePage(url);
+    const cursorWhere = page.beforeId ? ' AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))' : '';
+    const bindings = [user.id, other.id, other.id, user.id];
+    if (page.beforeId) bindings.push(page.before, page.before, page.beforeId);
+    bindings.push(page.limit + 1);
+    const messages = await env.DB.prepare(`SELECT m.* FROM dm_messages m WHERE ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))${cursorWhere} ORDER BY m.created_at DESC,m.id DESC LIMIT ?`)
+      .bind(...bindings).all();
+    const hasMore = messages.results.length > page.limit;
+    const rows = messages.results.slice(0, page.limit).reverse();
+    const reactions = await loadMessageReactions(rows.map((row) => row.id), user.id, env);
+    const mappedMessages = await Promise.all(rows.map(async (item) => ({
+      id: item.id, fromId: item.from_id, toId: item.to_id, text: item.body, editedAt: item.edited_at, createdAt: item.created_at,
+      reactions: reactions[item.id] || [],
+      ...(item.reply_to_id ? { replyTo: await getDmReply(item.reply_to_id, user.id, other.id, env) } : {}),
       sender: publicUser(item.from_id === user.id ? user : other, creator),
-    })) }, 200, cors);
+    })));
+    return json({ messages: mappedMessages, hasMore, nextCursor: rows.length ? { before: rows[0].created_at, beforeId: rows[0].id } : null }, 200, cors);
   }
 
   if (method === 'POST' && path === '/api/dms') {
@@ -477,10 +555,108 @@ async function routeApi(request, env, url, cors) {
     const text = String(body.text ?? '').trim();
     if (!other || !(await areFriends(user.id, other.id, env))) throw apiError(403, 'friendship_required');
     if (!text || text.length > 4000) throw apiError(400, 'invalid_message');
-    const message = { id: crypto.randomUUID(), fromId: user.id, toId: other.id, text, createdAt: now };
-    await env.DB.prepare('INSERT INTO dm_messages(id,from_id,to_id,body,created_at) VALUES(?,?,?,?,?)')
-      .bind(message.id, message.fromId, message.toId, message.text, message.createdAt).run();
-    return json({ message: { ...message, sender: publicUser(user, creator) } }, 201, cors);
+    const requestedId = String(body.id ?? '').toLowerCase();
+    const messageId = requestedId || crypto.randomUUID();
+    if (!/^[\da-f-]{36}$/i.test(messageId)) throw apiError(400, 'invalid_message_id');
+    const replyToId = String(body.replyToId ?? '') || null;
+    if (replyToId && !await getDmReply(replyToId, user.id, other.id, env)) throw apiError(400, 'invalid_reply_target');
+    await env.DB.prepare('INSERT OR IGNORE INTO dm_messages(id,from_id,to_id,body,reply_to_id,created_at) VALUES(?,?,?,?,?,?)')
+      .bind(messageId, user.id, other.id, text, replyToId, now).run();
+    const saved = await env.DB.prepare('SELECT * FROM dm_messages WHERE id=?').bind(messageId).first();
+    if (!saved || saved.from_id !== user.id || saved.to_id !== other.id || saved.body !== text) throw apiError(409, 'message_id_conflict');
+    await publishConversationEvent(env, [user.id, other.id], { type: 'dm-message', fromId: user.id, toId: other.id, messageId: saved.id });
+    return json({ message: { id: saved.id, fromId: saved.from_id, toId: saved.to_id, text: saved.body, createdAt: saved.created_at,
+      ...(saved.reply_to_id ? { replyTo: await getDmReply(saved.reply_to_id, user.id, other.id, env) } : {}),
+      sender: publicUser(user, creator) } }, requestedId ? 200 : 201, cors);
+  }
+
+  if (method === 'POST' && path === '/api/dms/read') {
+    const friendId = String(body.with ?? '');
+    if (!(await areFriends(user.id, friendId, env))) throw apiError(403, 'friendship_required');
+    const messageId = String(body.messageId ?? '');
+    const message = messageId
+      ? await env.DB.prepare('SELECT id,created_at FROM dm_messages WHERE id=? AND from_id=? AND to_id=?').bind(messageId, friendId, user.id).first()
+      : await env.DB.prepare('SELECT id,created_at FROM dm_messages WHERE from_id=? AND to_id=? ORDER BY created_at DESC,id DESC LIMIT 1').bind(friendId, user.id).first();
+    if (!message) return json({ ok: true, unreadCount: 0 }, 200, cors);
+    await env.DB.prepare(`INSERT INTO dm_read_state(user_id,friend_id,last_read_at,last_read_message_id) VALUES(?,?,?,?)
+      ON CONFLICT(user_id,friend_id) DO UPDATE SET last_read_at=excluded.last_read_at,last_read_message_id=excluded.last_read_message_id
+      WHERE excluded.last_read_at>dm_read_state.last_read_at OR (excluded.last_read_at=dm_read_state.last_read_at AND excluded.last_read_message_id>dm_read_state.last_read_message_id)`)
+      .bind(user.id, friendId, message.created_at, message.id).run();
+    return json({ ok: true }, 200, cors);
+  }
+
+  if (method === 'POST' && path === '/api/dms/reactions') {
+    const friendId = String(body.with ?? '');
+    const messageId = String(body.messageId ?? '');
+    if (!(await areFriends(user.id, friendId, env))) throw apiError(403, 'friendship_required');
+    const message = await env.DB.prepare('SELECT id FROM dm_messages WHERE id=? AND ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))')
+      .bind(messageId, user.id, friendId, friendId, user.id).first();
+    if (!message) throw apiError(404, 'message_not_found');
+    const reactions = await toggleMessageReaction(messageId, user.id, String(body.emoji ?? ''), now, env);
+    return json({ reactions }, 200, cors);
+  }
+  if (method === 'POST' && path === '/api/dms/edit') {
+    const friendId = String(body.with ?? '');
+    const messageId = String(body.messageId ?? '');
+    const text = String(body.text ?? '').trim();
+    if (!text || text.length > 4000) throw apiError(400, 'invalid_message');
+    if (!(await areFriends(user.id, friendId, env))) throw apiError(403, 'friendship_required');
+    const message = await env.DB.prepare('SELECT id FROM dm_messages WHERE id=? AND from_id=? AND to_id=?').bind(messageId, user.id, friendId).first();
+    if (!message) throw apiError(404, 'message_not_found');
+    await env.DB.prepare('UPDATE dm_messages SET body=?,edited_at=? WHERE id=? AND from_id=?').bind(text, now, messageId, user.id).run();
+    await publishConversationEvent(env, [user.id, friendId], { type: 'dm-message', fromId: user.id, toId: friendId, messageId });
+    return json({ ok: true, editedAt: now }, 200, cors);
+  }
+  if (method === 'POST' && path === '/api/dms/delete') {
+    const friendId = String(body.with ?? '');
+    const messageId = String(body.messageId ?? '');
+    if (!(await areFriends(user.id, friendId, env))) throw apiError(403, 'friendship_required');
+    const message = await env.DB.prepare('SELECT id FROM dm_messages WHERE id=? AND from_id=? AND to_id=?').bind(messageId, user.id, friendId).first();
+    if (!message) throw apiError(404, 'message_not_found');
+    await env.DB.prepare('DELETE FROM message_reactions WHERE message_id=?').bind(messageId).run();
+    await env.DB.prepare('DELETE FROM dm_messages WHERE id=? AND from_id=?').bind(messageId, user.id).run();
+    await publishConversationEvent(env, [user.id, friendId], { type: 'dm-message', fromId: user.id, toId: friendId, messageId });
+    return json({ ok: true }, 200, cors);
+  }
+
+  if (method === 'POST' && path === '/api/reports') {
+    const targetUserId = String(body.targetUserId ?? '');
+    const messageId = String(body.messageId ?? '') || null;
+    const communityId = String(body.communityId ?? '') || null;
+    const channelId = String(body.channelId ?? '') || null;
+    const reason = String(body.reason ?? '');
+    const details = String(body.details ?? '').trim();
+    if (!targetUserId || targetUserId === user.id) throw apiError(400, 'invalid_report_target');
+    if (!REPORT_REASONS.has(reason)) throw apiError(400, 'invalid_report_reason');
+    if (details.length > 1000) throw apiError(400, 'report_details_too_long');
+    const target = await env.DB.prepare('SELECT id FROM users WHERE id=?').bind(targetUserId).first();
+    if (!target) throw apiError(404, 'user_not_found');
+    let permitted = false;
+    if (communityId) {
+      if (!await isCommunityMember(communityId, user.id, env) || !await isCommunityMember(communityId, targetUserId, env)) throw apiError(403, 'report_context_forbidden');
+      permitted = true;
+      if (messageId) {
+        const message = await env.DB.prepare('SELECT 1 FROM community_messages WHERE id=? AND community_id=? AND channel_id=? AND user_id=?')
+          .bind(messageId, communityId, channelId, targetUserId).first();
+        if (!message) throw apiError(400, 'invalid_report_context');
+      }
+    } else if (await areFriends(user.id, targetUserId, env)) {
+      permitted = true;
+      if (messageId) {
+        const message = await env.DB.prepare('SELECT 1 FROM dm_messages WHERE id=? AND from_id=? AND to_id=?').bind(messageId, targetUserId, user.id).first();
+        if (!message) throw apiError(400, 'invalid_report_context');
+      }
+    } else if (!messageId) {
+      permitted = Boolean(await env.DB.prepare(`SELECT 1 FROM community_members a JOIN community_members b ON b.community_id=a.community_id
+        WHERE a.user_id=? AND b.user_id=? LIMIT 1`).bind(user.id, targetUserId).first());
+    }
+    if (!permitted) throw apiError(403, 'report_context_forbidden');
+    const recent = await env.DB.prepare('SELECT COUNT(*) AS count FROM user_reports WHERE reporter_id=? AND created_at>?').bind(user.id, now - 60 * 60 * 1000).first();
+    if (Number(recent?.count || 0) >= 10) throw apiError(429, 'report_rate_limited');
+    const reportId = crypto.randomUUID();
+    await env.DB.prepare(`INSERT INTO user_reports(id,reporter_id,target_user_id,message_id,community_id,channel_id,reason,details,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`).bind(reportId, user.id, targetUserId, messageId, communityId, channelId, reason, details, now).run();
+    return json({ ok: true, reportId }, 201, cors);
   }
 
   if (method === 'GET' && path === '/api/communities') {
@@ -499,7 +675,7 @@ async function routeApi(request, env, url, cors) {
     return json({ community: { ...community, role: 'owner', ownerId: user.id } }, 201, cors);
   }
 
-  const communityMatch = path.match(/^\/api\/communities\/(community-[\da-f-]{36})(?:\/(messages|invites))?$/i);
+  const communityMatch = path.match(/^\/api\/communities\/(community-[\da-f-]{36})(?:\/(messages|invites|unread|read|reactions))?$/i);
   if (communityMatch) {
     const communityId = communityMatch[1];
     const subresource = communityMatch[2] ?? '';
@@ -522,17 +698,63 @@ async function routeApi(request, env, url, cors) {
         .bind(await sha256(code), communityId, user.id, now + 7 * 24 * 60 * 60 * 1000, now).run();
       return json({ code, expiresAt: now + 7 * 24 * 60 * 60 * 1000 }, 201, cors);
     }
+    if (subresource === 'unread' && method === 'GET') {
+      const result = await env.DB.prepare(`SELECT c.id AS channel_id,COUNT(m.id) AS unread_count
+        FROM community_channels c
+        LEFT JOIN community_channel_reads r ON r.user_id=? AND r.community_id=c.community_id AND r.channel_id=c.id
+        LEFT JOIN community_messages m ON m.community_id=c.community_id AND m.channel_id=c.id AND m.user_id<>
+          ? AND ((r.user_id IS NULL AND m.created_at >= (SELECT CAST(value AS INTEGER) FROM app_meta WHERE key='conversation_read_tracking_started_at'))
+            OR (r.user_id IS NOT NULL AND (m.created_at>r.last_read_at OR (m.created_at=r.last_read_at AND m.id>r.last_read_message_id))))
+        WHERE c.community_id=? AND c.type='text' GROUP BY c.id`)
+        .bind(user.id, user.id, communityId).all();
+      return json({ unread: Object.fromEntries(result.results.map((row) => [row.channel_id, Number(row.unread_count)])) }, 200, cors);
+    }
+    if (subresource === 'read' && method === 'POST') {
+      const channelId = String(body.channelId ?? '');
+      const channel = await env.DB.prepare("SELECT 1 FROM community_channels WHERE community_id=? AND id=? AND type='text'").bind(communityId, channelId).first();
+      if (!channel) throw apiError(404, 'channel_not_found');
+      const messageId = String(body.messageId ?? '');
+      const message = messageId
+        ? await env.DB.prepare('SELECT id,created_at FROM community_messages WHERE id=? AND community_id=? AND channel_id=?').bind(messageId, communityId, channelId).first()
+        : await env.DB.prepare('SELECT id,created_at FROM community_messages WHERE community_id=? AND channel_id=? ORDER BY created_at DESC,id DESC LIMIT 1').bind(communityId, channelId).first();
+      if (!message) return json({ ok: true }, 200, cors);
+      await env.DB.prepare(`INSERT INTO community_channel_reads(user_id,community_id,channel_id,last_read_at,last_read_message_id) VALUES(?,?,?,?,?)
+        ON CONFLICT(user_id,community_id,channel_id) DO UPDATE SET last_read_at=excluded.last_read_at,last_read_message_id=excluded.last_read_message_id
+        WHERE excluded.last_read_at>community_channel_reads.last_read_at OR (excluded.last_read_at=community_channel_reads.last_read_at AND excluded.last_read_message_id>community_channel_reads.last_read_message_id)`)
+        .bind(user.id, communityId, channelId, message.created_at, message.id).run();
+      return json({ ok: true }, 200, cors);
+    }
+    if (subresource === 'reactions' && method === 'POST') {
+      const channelId = String(body.channelId ?? '');
+      const messageId = String(body.messageId ?? '');
+      const message = await env.DB.prepare("SELECT 1 FROM community_messages m JOIN community_channels c ON c.community_id=m.community_id AND c.id=m.channel_id WHERE m.id=? AND m.community_id=? AND m.channel_id=? AND c.type='text'")
+        .bind(messageId, communityId, channelId).first();
+      if (!message) throw apiError(404, 'message_not_found');
+      const reactions = await toggleMessageReaction(messageId, user.id, String(body.emoji ?? ''), now, env);
+      return json({ reactions }, 200, cors);
+    }
     if (subresource === 'messages' && method === 'GET') {
       const channelId = String(url.searchParams.get('channel') ?? '');
       const channel = await env.DB.prepare("SELECT 1 FROM community_channels WHERE community_id=? AND id=? AND type='text'").bind(communityId, channelId).first();
       if (!channel) throw apiError(404, 'channel_not_found');
-      const rows = await env.DB.prepare(`SELECT m.*,u.display_name,u.username,u.tag,u.avatar FROM community_messages m
-        JOIN users u ON u.id=m.user_id WHERE m.community_id=? AND m.channel_id=? ORDER BY m.created_at DESC LIMIT 500`)
-        .bind(communityId, channelId).all();
-      return json({ messages: rows.results.reverse().map((item) => ({
+      const page = readMessagePage(url);
+      const cursorWhere = page.beforeId ? ' AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))' : '';
+      const bindings = [communityId, channelId];
+      if (page.beforeId) bindings.push(page.before, page.before, page.beforeId);
+      bindings.push(page.limit + 1);
+      const result = await env.DB.prepare(`SELECT m.*,u.display_name,u.username,u.tag,u.avatar,ru.display_name AS reply_sender,rm.body AS reply_body FROM community_messages m
+        JOIN users u ON u.id=m.user_id LEFT JOIN community_messages rm ON rm.id=m.reply_to_id AND rm.community_id=m.community_id AND rm.channel_id=m.channel_id
+        LEFT JOIN users ru ON ru.id=rm.user_id WHERE m.community_id=? AND m.channel_id=?${cursorWhere} ORDER BY m.created_at DESC,m.id DESC LIMIT ?`)
+        .bind(...bindings).all();
+      const hasMore = result.results.length > page.limit;
+      const rows = result.results.slice(0, page.limit).reverse();
+      const reactions = await loadMessageReactions(rows.map((row) => row.id), user.id, env);
+      return json({ messages: rows.map((item) => ({
         id: item.id, userId: item.user_id, sender: item.display_name, username: item.username,
-        tag: item.tag, avatar: item.avatar, text: item.body, createdAt: item.created_at,
-      })) }, 200, cors);
+        tag: item.tag, avatar: item.avatar, text: item.body, editedAt: item.edited_at, createdAt: item.created_at,
+        reactions: reactions[item.id] || [],
+        ...(item.reply_to_id && item.reply_body != null ? { replyTo: { id: item.reply_to_id, text: item.reply_body, sender: item.reply_sender || 'Mensagem' } } : {}),
+      })), hasMore, nextCursor: rows.length ? { before: rows[0].created_at, beforeId: rows[0].id } : null }, 200, cors);
     }
     if (subresource === 'messages' && method === 'POST') {
       const channelId = String(body.channelId ?? '');
@@ -540,10 +762,49 @@ async function routeApi(request, env, url, cors) {
       const channel = await env.DB.prepare("SELECT 1 FROM community_channels WHERE community_id=? AND id=? AND type='text'").bind(communityId, channelId).first();
       if (!channel) throw apiError(404, 'channel_not_found');
       if (!text || text.length > 4000) throw apiError(400, 'invalid_message');
-      const messageId = crypto.randomUUID();
-      await env.DB.prepare('INSERT INTO community_messages(id,community_id,channel_id,user_id,body,created_at) VALUES(?,?,?,?,?,?)')
-        .bind(messageId, communityId, channelId, user.id, text, now).run();
-      return json({ message: { id: messageId, userId: user.id, sender: user.display_name, username: user.username, tag: user.tag, avatar: user.avatar, text, createdAt: now } }, 201, cors);
+      const requestedId = String(body.id ?? '').toLowerCase();
+      const messageId = requestedId || crypto.randomUUID();
+      if (!/^[\da-f-]{36}$/i.test(messageId)) throw apiError(400, 'invalid_message_id');
+      const replyToId = String(body.replyToId ?? '') || null;
+      if (replyToId && !await env.DB.prepare('SELECT 1 FROM community_messages WHERE id=? AND community_id=? AND channel_id=?').bind(replyToId, communityId, channelId).first()) throw apiError(400, 'invalid_reply_target');
+      await env.DB.prepare('INSERT OR IGNORE INTO community_messages(id,community_id,channel_id,user_id,body,reply_to_id,created_at) VALUES(?,?,?,?,?,?,?)')
+        .bind(messageId, communityId, channelId, user.id, text, replyToId, now).run();
+      const saved = await env.DB.prepare('SELECT * FROM community_messages WHERE id=?').bind(messageId).first();
+      if (!saved || saved.community_id !== communityId || saved.channel_id !== channelId || saved.user_id !== user.id || saved.body !== text) throw apiError(409, 'message_id_conflict');
+      const memberRows = await env.DB.prepare('SELECT user_id FROM community_members WHERE community_id=?').bind(communityId).all();
+      await publishConversationEvent(env, memberRows.results.map((member) => member.user_id), {
+        type: 'community-message', communityId, channelId, messageId: saved.id, userId: user.id,
+      });
+      const reply = saved.reply_to_id ? await env.DB.prepare(`SELECT m.id,m.body,u.display_name FROM community_messages m JOIN users u ON u.id=m.user_id
+        WHERE m.id=? AND m.community_id=? AND m.channel_id=?`).bind(saved.reply_to_id, communityId, channelId).first() : null;
+      return json({ message: { id: saved.id, userId: saved.user_id, sender: user.display_name, username: user.username, tag: user.tag,
+        ...(reply ? { replyTo: { id: reply.id, text: reply.body, sender: reply.display_name } } : {}),
+        avatar: user.avatar, text: saved.body, createdAt: saved.created_at } }, requestedId ? 200 : 201, cors);
+    }
+    if (subresource === 'messages' && method === 'PATCH') {
+      const channelId = String(body.channelId ?? '');
+      const messageId = String(body.messageId ?? '');
+      const text = String(body.text ?? '').trim();
+      if (!text || text.length > 4000) throw apiError(400, 'invalid_message');
+      const message = await env.DB.prepare("SELECT id FROM community_messages WHERE id=? AND community_id=? AND channel_id=? AND user_id=?")
+        .bind(messageId, communityId, channelId, user.id).first();
+      if (!message) throw apiError(404, 'message_not_found');
+      await env.DB.prepare('UPDATE community_messages SET body=?,edited_at=? WHERE id=? AND user_id=?').bind(text, now, messageId, user.id).run();
+      const memberRows = await env.DB.prepare('SELECT user_id FROM community_members WHERE community_id=?').bind(communityId).all();
+      await publishConversationEvent(env, memberRows.results.map((member) => member.user_id), { type: 'community-message', communityId, channelId, messageId, userId: user.id });
+      return json({ ok: true, editedAt: now }, 200, cors);
+    }
+    if (subresource === 'messages' && method === 'DELETE') {
+      const channelId = String(body.channelId ?? '');
+      const messageId = String(body.messageId ?? '');
+      const message = await env.DB.prepare("SELECT id FROM community_messages WHERE id=? AND community_id=? AND channel_id=? AND user_id=?")
+        .bind(messageId, communityId, channelId, user.id).first();
+      if (!message) throw apiError(404, 'message_not_found');
+      await env.DB.prepare('DELETE FROM message_reactions WHERE message_id=?').bind(messageId).run();
+      await env.DB.prepare('DELETE FROM community_messages WHERE id=? AND user_id=?').bind(messageId, user.id).run();
+      const memberRows = await env.DB.prepare('SELECT user_id FROM community_members WHERE community_id=?').bind(communityId).all();
+      await publishConversationEvent(env, memberRows.results.map((member) => member.user_id), { type: 'community-message', communityId, channelId, messageId, userId: user.id });
+      return json({ ok: true }, 200, cors);
     }
     throw apiError(404, 'not_found');
   }
@@ -693,6 +954,58 @@ export class VoiceRoom {
   webSocketError(socket) { this.remove(socket); }
 }
 
+export class ConversationHub {
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method === 'POST' && url.pathname === '/notify') {
+      let event;
+      try { event = await request.json(); } catch { return json({ error: 'invalid_json' }, 400); }
+      const safeEvent = event?.type === 'dm-message'
+        ? { type: event.type, fromId: String(event.fromId ?? ''), toId: String(event.toId ?? ''), messageId: String(event.messageId ?? '') }
+        : event?.type === 'community-message'
+          ? { type: event.type, communityId: String(event.communityId ?? ''), channelId: String(event.channelId ?? ''), messageId: String(event.messageId ?? ''), userId: String(event.userId ?? '') }
+          : null;
+      if (!safeEvent) return json({ error: 'invalid_event' }, 400);
+      for (const socket of this.ctx.getWebSockets('conversation-client')) {
+        const attachment = socket.deserializeAttachment() ?? {};
+        if (attachment.authenticated && socket.readyState === WebSocket.OPEN) {
+          try { socket.send(JSON.stringify(safeEvent)); } catch {}
+        }
+      }
+      return json({ ok: true });
+    }
+    if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return new Response('Not found', { status: 404 });
+    const userId = url.pathname.match(/^\/chat\/([\da-f-]{36})$/i)?.[1];
+    if (!userId) return new Response('Not found', { status: 404 });
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server, ['conversation-client']);
+    server.serializeAttachment({ userId, authenticated: false });
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(socket, raw) {
+    if (typeof raw !== 'string' || raw.length > 4096) { try { socket.close(1008, 'invalid message'); } catch {} return; }
+    let message;
+    try { message = JSON.parse(raw); } catch { try { socket.close(1008, 'invalid message'); } catch {} return; }
+    const attachment = socket.deserializeAttachment() ?? {};
+    if (!attachment.authenticated) {
+      if (message.type !== 'auth' || !/^[a-f0-9]{64}$/i.test(String(message.token ?? ''))) { try { socket.close(1008, 'authentication required'); } catch {} return; }
+      const tokenHash = await sha256(String(message.token).toLowerCase());
+      const session = await this.env.DB.prepare('SELECT u.id,u.banned FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?')
+        .bind(tokenHash).first();
+      if (!session || session.id !== attachment.userId || session.banned) { try { socket.close(1008, 'unauthorized'); } catch {} return; }
+      socket.serializeAttachment({ ...attachment, authenticated: true });
+      try { socket.send(JSON.stringify({ type: 'ready' })); } catch {}
+    }
+  }
+
+  webSocketClose() {}
+  webSocketError() {}
+}
+
 export class AuthRateLimiter {
   constructor(ctx) {
     this.ctx = ctx;
@@ -760,6 +1073,11 @@ export default {
         if (request.method === 'POST' && url.pathname === '/api/auth/register') await enforceAuthLimit(request, env, 'register');
         if (request.method === 'POST' && url.pathname === '/api/auth/login') await enforceAuthLimit(request, env, 'login');
         return await routeApi(request, env, url, cors);
+      }
+      const chatMatch = url.pathname.match(/^\/chat\/([\da-f-]{36})$/i);
+      if (chatMatch && request.headers.get('Upgrade')?.toLowerCase() === 'websocket') {
+        const id = env.CONVERSATIONS.idFromName(chatMatch[1].toLowerCase());
+        return env.CONVERSATIONS.get(id).fetch(request);
       }
       const signalMatch = url.pathname.match(/^\/signal\/([a-f0-9]{64})$/);
       if (signalMatch && request.headers.get('Upgrade')?.toLowerCase() === 'websocket') {

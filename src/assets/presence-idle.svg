@@ -1,4 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <circle cx="12" cy="12" r="11" fill="#111216"/>
-  <path fill="#f1c75b" d="M11.5 3.1a8.9 8.9 0 1 0 8.9 13.2 7.4 7.4 0 0 1-8.9-13.2Z"/>
+  <defs>
+    <mask id="crescentCut">
+      <rect width="24" height="24" fill="#000"/>
+      <circle cx="12" cy="12" r="11" fill="#fff"/>
+      <circle cx="17.2" cy="7.6" r="9.1" fill="#000"/>
+    </mask>
+  </defs>
+  <g transform="translate(24 0) scale(-1 1)">
+    <circle cx="12" cy="12" r="11" fill="#f3bd43" mask="url(#crescentCut)"/>
+  </g>
 </svg>

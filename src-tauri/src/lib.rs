@@ -51,9 +51,34 @@ fn open_metered_setup() -> Result<(), String> {
     Err("A abertura do navegador não é compatível com este sistema.".into())
 }
 
+#[tauri::command]
+fn window_action(window: tauri::Window, action: String) -> Result<bool, String> {
+    match action.as_str() {
+        "minimize" => {
+            window.minimize().map_err(|error| error.to_string())?;
+            Ok(false)
+        }
+        "toggle-maximize" => {
+            let maximized = window.is_maximized().map_err(|error| error.to_string())?;
+            if maximized {
+                window.unmaximize().map_err(|error| error.to_string())?;
+            } else {
+                window.maximize().map_err(|error| error.to_string())?;
+            }
+            Ok(!maximized)
+        }
+        "is-maximized" => window.is_maximized().map_err(|error| error.to_string()),
+        "close" => {
+            window.close().map_err(|error| error.to_string())?;
+            Ok(false)
+        }
+        _ => Err("Ação de janela inválida.".into()),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![get_game_activity, open_metered_setup]);
+    let builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![get_game_activity, open_metered_setup, window_action]);
 
     #[cfg(all(windows, not(debug_assertions)))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());

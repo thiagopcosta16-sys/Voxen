@@ -41,8 +41,18 @@ Para publicar uma versão, use uma tag `v*` ou execute o workflow manual de comp
 
 ## Escopo atual
 
-O app sincroniza comunidades, canais e novas mensagens de texto quando a versão Cloudflare está ativa; convites de comunidade expiram em sete dias. O histórico local de mensagens de servidor não é migrado automaticamente. O D1 começa vazio, então contas locais antigas também não aparecem nele automaticamente e precisam criar novas contas.
+O app sincroniza comunidades, canais e novas mensagens de texto quando a versão Cloudflare está ativa; convites de comunidade expiram em sete dias. PVs e canais suportam paginação de 50 mensagens (máximo de 100), estados de envio e repetição idempotente. A navegação mostra contadores de não lidas em PVs e canais, com marcadores de leitura por conta. O início do contador fica registrado no schema para que o histórico anterior não apareça inteiro como novo. Um Durable Object `ConversationHub` autenticado entrega eventos de mensagens novas às sessões conectadas; a consulta periódica continua como recuperação quando a conexão ao vivo cai. Ao atualizar um D1 existente, execute novamente o passo 4 para criar as tabelas de leitura. A migração do Durable Object é aplicada pelo Wrangler durante o deploy. O histórico local de mensagens de servidor não é migrado automaticamente. O D1 começa vazio, então contas locais antigas também não aparecem nele automaticamente e precisam criar novas contas.
 
 O áudio e vídeo trafegam diretamente entre os participantes quando a rede permite; TURN retransmite quando a conexão direta falha. O Open Relay tem cota gratuita limitada, portanto é uma solução temporária para testes, não uma garantia de capacidade para muitos usuários. Durable Objects usam uma indicação de região próxima da América do Sul, mas a Cloudflare pode instanciá-los na região suportada mais próxima.
 
 O banco D1 desta conta foi criado em ENAM (leste da América do Norte). A Cloudflare não oferece uma região primária D1 na América do Sul; gravações podem ter mais latência no Brasil. O serviço continua acessível globalmente pela rede Cloudflare, mas o desempenho real deve ser medido com usuários de teste.
+
+### Respostas a mensagens
+
+Mensagens de PV e canais de texto podem citar uma mensagem anterior. Em um D1 que já existia antes desse recurso, aplique uma vez antes do próximo deploy: `npx wrangler d1 execute voxen --remote --file server/cloudflare/migrations/0003_message_replies.sql --config server/cloudflare/wrangler.toml`. Bancos novos já recebem as colunas no `schema.sql`.
+
+Reações usam uma tabela separada. Em bancos existentes, aplique também `npx wrangler d1 execute voxen --remote --file server/cloudflare/migrations/0004_message_reactions.sql --config server/cloudflare/wrangler.toml` antes de publicar o Worker.
+
+Edição de mensagens armazena o horário da última edição nas duas tabelas de mensagens. Em D1 já criado, aplique `npx wrangler d1 execute voxen --remote --file server/cloudflare/migrations/0005_message_edits.sql --config server/cloudflare/wrangler.toml` antes de publicar.
+
+Denúncias ficam privadas na tabela `user_reports`. Para um D1 existente, aplique `npx wrangler d1 execute voxen --remote --file server/cloudflare/migrations/0006_user_reports.sql --config server/cloudflare/wrangler.toml` antes de publicar.

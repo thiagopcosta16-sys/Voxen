@@ -10,7 +10,7 @@ Também inclui a API local de contas: cadastro e login por e-mail, perfis com `@
 
 - `GET /healthz` para verificar se o processo está respondendo.
 - `WS /signal` para entrar em salas e encaminhar ofertas, respostas e candidatos ICE.
-- `POST /api/auth/register` e `POST /api/auth/login` para criar conta e entrar; `GET /api/me` retorna o próprio perfil.
+- `POST /api/auth/register` e `POST /api/auth/login` para criar conta e entrar; `POST /api/auth/password` troca a senha autenticada após validar a senha atual; `GET /api/me` retorna o próprio perfil.
 - `GET /api/friends`, `POST /api/friends/request` e `POST /api/friends/respond` para amigos e pedidos. A busca aceita `@usuário`, `#número` ou `@usuário#número`.
 - `GET /api/users/:id` entrega detalhes e bio do perfil quando alguém abre o perfil; a bio não é incluída na lista de amigos nem nas mensagens.
 - `GET /api/dms?with=id` e `POST /api/dms` para conversas diretas entre amigos.

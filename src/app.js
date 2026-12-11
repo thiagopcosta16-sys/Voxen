@@ -447,6 +447,7 @@ async function toggleMicrophone() {
 
 const communitiesStorageKey = 'voxen.communities';
 const messagesStorageKey = 'voxen.localMessages';
+const LOCAL_THEME_KEY = 'voxen.localTheme';
 const TEST_BOT_STATE_KEY = 'voxen.testBots';
 function loadTestBotState() {
   try {
@@ -471,13 +472,21 @@ const profileMediaDbName = 'voxen.profile-media';
 const ACCOUNT_TOKEN_KEY = 'voxen.accountToken';
 const ACCOUNT_API = window.VOXEN_SERVER_CONFIG?.apiBase || 'http://127.0.0.1:17315/api';
 let currentAccount = null;
+let accountEmailVisible = false;
 let friendsState = { friends: [], incoming: [], outgoing: [] };
 let activeDmUser = null;
 let dmRefreshTimer = 0;
 let friendsRefreshTimer = 0;
 let dmMessageSignature = '';
 let communityMessageRefreshTimer = 0;
+let communityMessagesSignature = '';
 let activeCloudMessageIds = new Set();
+let messageHistoryPage = { key: '', hasMore: false, cursor: null, loading: false, loaded: false };
+let conversationSocket = null;
+let conversationSocketRetryTimer = 0;
+let conversationSocketAttempts = 0;
+let communityUnreadCounts = {};
+const lastReadSubmitted = new Map();
 let profileBannerUrl = '';
 let profileBannerDraftUrl = '';
 let profileBannerDraftBlob = null;
@@ -491,6 +500,44 @@ let gamePresenceRefreshTimer = 0;
 let presenceHeartbeatTimer = 0;
 localStorage.removeItem('voxen.dmContacts');
 let currentProfile = loadProfile();
+function normalizeThemeColor(value, fallback) { return /^#[0-9a-f]{6}$/i.test(String(value ?? '')) ? value : fallback; }
+function mixThemeColor(foreground, background, foregroundWeight, alpha = 1) {
+  const first = foreground.slice(1).match(/../g).map((value) => parseInt(value, 16));
+  const second = background.slice(1).match(/../g).map((value) => parseInt(value, 16));
+  const channels = first.map((value, index) => Math.round(value * foregroundWeight + second[index] * (1 - foregroundWeight)));
+  return alpha >= 1 ? `rgb(${channels.join(', ')})` : `rgba(${channels.join(', ')}, ${alpha})`;
+}
+function themeButtonTextColor(hex) {
+  const parts = hex.slice(1).match(/../g).map((value) => parseInt(value, 16) / 255);
+  const linear = parts.map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+  const luminance = linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+  return luminance > 0.43 ? '#211a2a' : '#fffafd';
+}
+function themeColorLuminance(hex) {
+  const channels = hex.slice(1).match(/../g).map((value) => parseInt(value, 16) / 255);
+  const linear = channels.map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+  return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+}
+function normalizeLocalTheme(value = {}) {
+  return {
+    name: ['neptune', 'galact', 'cute', 'custom'].includes(value.name) ? value.name : 'galact',
+    base: normalizeThemeColor(value.base, '#22202a'),
+    accent: normalizeThemeColor(value.accent, '#ad91ff'),
+    backgroundId: typeof value.backgroundId === 'string' && value.backgroundId === 'local-theme-background' ? value.backgroundId : '',
+    backgroundType: value.backgroundType === 'video' ? 'video' : 'image',
+  };
+}
+function loadLocalTheme() {
+  try { return normalizeLocalTheme(JSON.parse(localStorage.getItem(LOCAL_THEME_KEY) || '{}')); }
+  catch { return normalizeLocalTheme(); }
+}
+let localTheme = loadLocalTheme();
+let themeBackgroundUrl = '';
+let themeBackgroundDraftUrl = '';
+let themeBackgroundDraftBlob = null;
+let themeBackgroundRemoved = false;
+let themeBackgroundPreviewUrl = '';
+let themeBackgroundDraftType = 'image';
 let communities = loadCommunities();
 let localMessages = loadLocalMessages();
 let cloudOwnedCommunityIds = new Set();
@@ -565,6 +612,7 @@ async function sendPresenceHeartbeat(online = true) {
 function accountErrorMessage(error) {
   const messages = {
     invalid_credentials: 'E-mail ou senha incorretos.', login_required: 'Entre na sua conta para usar essa função.',
+    invalid_current_password: 'A senha atual está incorreta.',
     invalid_email: 'Digite um e-mail válido.', invalid_password: 'A senha precisa ter entre 8 e 128 caracteres.',
     email_taken: 'Já existe uma conta com esse e-mail.', username_taken: 'Esse @ já está sendo usado.',
     invalid_username: 'O @ deve ter de 3 a 24 letras, números ou _.', invalid_display_name: 'O nome precisa ter até 32 caracteres.',
@@ -577,16 +625,74 @@ function accountErrorMessage(error) {
     user_not_found: 'Não encontrei uma conta com esse @ ou #.', cannot_add_self: 'Você não pode adicionar sua própria conta.',
     already_friends: 'Essa pessoa já está na sua lista de amigos.', request_already_sent: 'O pedido já foi enviado.',
     friendship_required: 'Vocês precisam ser amigos para conversar.',
+    invalid_message_id: 'Não foi possível preparar o envio da mensagem. Tente novamente.',
+    message_id_conflict: 'Não foi possível confirmar esta mensagem com segurança. Tente novamente.',
     community_membership_required: 'Você precisa entrar no servidor para ver esse conteúdo.',
     community_owner_required: 'Só o dono do servidor pode alterar essas configurações.',
     community_not_found: 'Esse servidor não existe mais.', community_id_taken: 'Esse servidor já está sincronizado.',
     invalid_invite: 'O código de convite é inválido.', invite_expired: 'Esse convite expirou ou não existe mais.',
     invalid_channel: 'Os dados de um canal são inválidos.', too_many_channels: 'Esse servidor atingiu o limite de canais.',
     channel_not_found: 'Esse canal não existe mais.', invalid_community_name: 'O nome do servidor precisa ter até 64 caracteres.',
+    invalid_report_target: 'Não é possível denunciar essa conta.', invalid_report_reason: 'Escolha um motivo válido para a denúncia.',
+    invalid_report_context: 'Essa mensagem não pertence à pessoa que você selecionou.', report_context_forbidden: 'Só é possível denunciar amigos ou pessoas da mesma comunidade.',
+    report_details_too_long: 'Os detalhes da denúncia devem ter até 1000 caracteres.', report_rate_limited: 'Você enviou muitas denúncias recentemente. Tente mais tarde.',
     community_sync_pending: 'O servidor ainda está sincronizando. Tente enviar a mensagem novamente em instantes.',
   };
   if (error instanceof TypeError) return 'Não consegui conectar ao servidor do VOXEN. Verifique sua conexão e tente novamente.';
   return messages[error.message] || error.message || 'Não foi possível concluir a ação.';
+}
+function closeConversationSocket() {
+  clearTimeout(conversationSocketRetryTimer);
+  conversationSocketRetryTimer = 0;
+  const socket = conversationSocket;
+  conversationSocket = null;
+  if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+}
+function scheduleConversationSocketRetry() {
+  if (!currentAccount || conversationSocketRetryTimer) return;
+  const delay = Math.min(30_000, 1000 * (2 ** Math.min(conversationSocketAttempts, 5)));
+  conversationSocketAttempts += 1;
+  conversationSocketRetryTimer = window.setTimeout(() => {
+    conversationSocketRetryTimer = 0;
+    connectConversationSocket();
+  }, delay);
+}
+function connectConversationSocket() {
+  closeConversationSocket();
+  if (!currentAccount) return;
+  const token = localStorage.getItem(ACCOUNT_TOKEN_KEY);
+  if (!token || typeof WebSocket === 'undefined') return;
+  const socketUrl = new URL(`/chat/${encodeURIComponent(currentAccount.id)}`, ACCOUNT_API);
+  socketUrl.protocol = socketUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+  let socket;
+  try { socket = new WebSocket(socketUrl); }
+  catch { scheduleConversationSocketRetry(); return; }
+  conversationSocket = socket;
+  socket.addEventListener('open', () => socket.send(JSON.stringify({ type: 'auth', token })));
+  socket.addEventListener('message', (event) => {
+    let message;
+    try { message = JSON.parse(event.data); } catch { return; }
+    if (message.type === 'ready') { conversationSocketAttempts = 0; return; }
+    if (message.type === 'dm-message') {
+      if (currentView === 'dm' && activeDmUser && [message.fromId, message.toId].includes(activeDmUser.id)) {
+        refreshDirectConversation().catch(() => {});
+      }
+      refreshFriends().catch(() => {});
+      return;
+    }
+    if (message.type === 'community-message' && currentCommunityId === message.communityId) {
+      refreshCommunityUnread(message.communityId).catch(() => {});
+      if (currentView === 'community' && `text-${document.querySelector('.channel.active')?.dataset.channel}` === message.channelId) {
+        refreshCommunityMessages(false).catch(() => {});
+      }
+    }
+  });
+  socket.addEventListener('close', () => {
+    if (conversationSocket !== socket) return;
+    conversationSocket = null;
+    scheduleConversationSocketRetry();
+  });
+  socket.addEventListener('error', () => socket.close());
 }
 function applyAccountUser(user) {
   currentAccount = user;
@@ -606,6 +712,8 @@ async function startAccountSession(data) {
   profileStorageKey = `voxen.profile.${data.user.id}`;
   currentProfile = loadProfile(profileStorageKey);
   applyAccountUser(data.user);
+  conversationSocketAttempts = 0;
+  connectConversationSocket();
   document.querySelector('#account-dialog').close();
   document.querySelector('#account-logout').hidden = false;
   sendPresenceHeartbeat();
@@ -622,6 +730,8 @@ async function restoreAccountSession() {
     profileStorageKey = `voxen.profile.${user.id}`;
     currentProfile = loadProfile(profileStorageKey);
     applyAccountUser(user);
+    conversationSocketAttempts = 0;
+    connectConversationSocket();
     document.querySelector('#account-logout').hidden = false;
     sendPresenceHeartbeat();
     await refreshFriends();
@@ -653,8 +763,12 @@ function applyMediaCrop(element, crop) {
 function openProfileMediaDb() {
   if (!('indexedDB' in window)) return Promise.reject(new Error('O armazenamento de mídia não está disponível neste app.'));
   if (!profileBannerDbPromise) profileBannerDbPromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open(profileMediaDbName, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('banners', { keyPath: 'id' });
+    const request = indexedDB.open(profileMediaDbName, 2);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains('banners')) db.createObjectStore('banners', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('theme-backgrounds')) db.createObjectStore('theme-backgrounds', { keyPath: 'id' });
+    };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error || new Error('Não foi possível abrir o armazenamento do banner.'));
   });
@@ -688,6 +802,86 @@ async function deleteBannerBlob(id) {
     transaction.onerror = () => reject(transaction.error || new Error('Não foi possível remover o banner antigo.'));
   });
 }
+async function saveThemeBackgroundBlob(blob) {
+  const db = await openProfileMediaDb();
+  await new Promise((resolve, reject) => {
+    const transaction = db.transaction('theme-backgrounds', 'readwrite');
+    transaction.objectStore('theme-backgrounds').put({ id: 'local-theme-background', blob });
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error('Não foi possível salvar o fundo personalizado.'));
+    transaction.onabort = () => reject(transaction.error || new Error('O salvamento do fundo foi cancelado.'));
+  });
+}
+async function loadThemeBackgroundBlob() {
+  const db = await openProfileMediaDb();
+  return new Promise((resolve, reject) => {
+    const request = db.transaction('theme-backgrounds', 'readonly').objectStore('theme-backgrounds').get('local-theme-background');
+    request.onsuccess = () => resolve(request.result?.blob || null);
+    request.onerror = () => reject(request.error || new Error('Não foi possível carregar o fundo personalizado.'));
+  });
+}
+async function deleteThemeBackgroundBlob() {
+  const db = await openProfileMediaDb();
+  await new Promise((resolve, reject) => {
+    const transaction = db.transaction('theme-backgrounds', 'readwrite');
+    transaction.objectStore('theme-backgrounds').delete('local-theme-background');
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error('Não foi possível remover o fundo personalizado.'));
+  });
+}
+function saveLocalTheme() {
+  localStorage.setItem(LOCAL_THEME_KEY, JSON.stringify(localTheme));
+}
+function applyLocalTheme(theme = localTheme, persist = true) {
+  localTheme = normalizeLocalTheme(theme);
+  const root = document.documentElement;
+  root.dataset.colorTheme = localTheme.name;
+  root.style.setProperty('--theme-custom-base', localTheme.base);
+  root.style.setProperty('--theme-custom-accent', localTheme.accent);
+  root.style.setProperty('--theme-custom-button-text', themeButtonTextColor(localTheme.accent));
+  root.style.setProperty('--theme-custom-muted', themeColorLuminance(localTheme.base) > 0.42 ? '#ece9f0' : '#aaa6b3');
+  if (localTheme.name === 'custom') {
+    root.style.setProperty('--theme-main', mixThemeColor(localTheme.base, '#101114', 0.13, 0.94));
+    root.style.setProperty('--theme-sidebar', mixThemeColor(localTheme.base, '#17181d', 0.18, 0.94));
+    root.style.setProperty('--theme-surface', mixThemeColor(localTheme.base, '#202126', 0.24, 0.96));
+    root.style.setProperty('--theme-surface-2', mixThemeColor(localTheme.base, '#282431', 0.27, 0.97));
+    root.style.setProperty('--theme-line', mixThemeColor(localTheme.accent, '#34313d', 0.2));
+    root.style.setProperty('--theme-accent-soft', mixThemeColor(localTheme.accent, '#211e27', 0.18));
+  } else {
+    for (const property of ['--theme-main', '--theme-sidebar', '--theme-surface', '--theme-surface-2', '--theme-line', '--theme-accent-soft']) root.style.removeProperty(property);
+  }
+  document.querySelectorAll('[data-color-theme]').forEach((button) => {
+    const selected = button.dataset.colorTheme === localTheme.name;
+    button.setAttribute('aria-pressed', String(selected));
+    button.classList.toggle('selected', selected);
+  });
+  const custom = document.querySelector('#custom-theme-settings');
+  if (custom) custom.hidden = localTheme.name !== 'custom';
+  if (persist) saveLocalTheme();
+  renderThemeWallpaper().catch(() => {});
+}
+async function renderThemeWallpaper() {
+  const layer = document.querySelector('#theme-wallpaper');
+  if (!layer) return;
+  layer.replaceChildren();
+  document.documentElement.removeAttribute('data-custom-wallpaper');
+  if (localTheme.name !== 'custom' || !localTheme.backgroundId) {
+    if (themeBackgroundUrl) URL.revokeObjectURL(themeBackgroundUrl);
+    themeBackgroundUrl = '';
+    return;
+  }
+  const blob = await loadThemeBackgroundBlob();
+  if (!blob || localTheme.name !== 'custom') return;
+  if (themeBackgroundUrl) URL.revokeObjectURL(themeBackgroundUrl);
+  themeBackgroundUrl = URL.createObjectURL(blob);
+  const media = document.createElement(localTheme.backgroundType === 'video' ? 'video' : 'img');
+  media.src = themeBackgroundUrl;
+  if (media instanceof HTMLVideoElement) { media.autoplay = true; media.loop = true; media.muted = true; media.playsInline = true; }
+  else media.alt = '';
+  layer.append(media);
+  document.documentElement.setAttribute('data-custom-wallpaper', 'true');
+}
+applyLocalTheme(localTheme, false);
 function setImagePreview(element, image, fallback, crop = null) {
   element.replaceChildren();
   if (image) {
@@ -695,9 +889,10 @@ function setImagePreview(element, image, fallback, crop = null) {
   } else element.textContent = fallback;
 }
 function appendBannerTransition(element, effect) {
-  if (effect === 'none') return;
+  element.dataset.bannerEffect = effect;
+  if (effect !== 'blur') return;
   const transition = document.createElement('div');
-  transition.className = `banner-transition${effect === 'blur' ? ' with-blur' : ''}`;
+  transition.className = 'banner-transition with-blur';
   transition.setAttribute('aria-hidden', 'true');
   element.append(transition);
 }
@@ -734,7 +929,8 @@ function updateProfileAppearance() {
   privateBio.textContent = currentProfile.bio || '';
   privateBio.hidden = !currentProfile.bio;
   const accountButton = document.querySelector('#account-open');
-  if (accountButton) accountButton.textContent = currentAccount ? `Conta · ${currentAccount.email || currentAccount.username}` : 'Entrar ou criar conta';
+  if (accountButton) accountButton.textContent = currentAccount ? 'Trocar de conta' : 'Entrar ou criar conta';
+  renderAccountSettings();
   const profileAvatar = document.querySelector('#profile-avatar-small');
   setImagePreview(profileAvatar, currentProfile.avatar, currentProfile.displayName[0].toUpperCase(), currentProfile.avatarCrop);
   setPresenceIndicator(profileAvatar, currentAccount ? normalizePresenceStatus(currentProfile.presenceStatus) : 'offline');
@@ -857,6 +1053,7 @@ async function syncCloudCommunities() {
       document.querySelector('#add-channel').hidden = !isCommunityOwner(active);
       document.querySelector('#add-voice-channel').hidden = !isCommunityOwner(active);
       renderChannels(); renderVoiceChannels(); renderMembers();
+      refreshCommunityUnread(active.id).catch(() => {});
     }
   }
 }
@@ -923,10 +1120,251 @@ function makeMessage(record, grouped = false, continuesGroup = false) {
   meta.className = 'message-meta';
   const name = document.createElement('strong'); name.textContent = sender;
   const time = document.createElement('span'); time.textContent = record.time || displayTime(record.createdAt || Date.now());
+  if (record.editedAt) { const edited = document.createElement('small'); edited.className = 'message-edited'; edited.textContent = 'editada'; time.append(' ', edited); }
   const text = document.createElement('p'); text.textContent = record.text || '';
-  meta.append(name, time); body.append(meta, text); article.append(avatar, body);
+  meta.append(name, time); body.append(meta);
+  if (record.replyTo?.text) {
+    const quote = document.createElement('button'); quote.type = 'button'; quote.className = 'message-reply-preview';
+    quote.textContent = `${record.replyTo.sender || 'Mensagem'}: ${record.replyTo.text}`;
+    quote.title = 'Mensagem respondida';
+    body.append(quote);
+  }
+  body.append(text);
+  if (record.deliveryState) {
+    const state = document.createElement('small'); state.className = `message-delivery-state ${record.deliveryState}`;
+    if (record.deliveryState === 'sending') state.textContent = 'Enviando…';
+    else if (record.deliveryState === 'sent') state.textContent = 'Enviado';
+    else {
+      state.textContent = 'Falha ao enviar';
+      if (record.retryTarget) {
+        const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'message-retry';
+        retry.textContent = 'Tentar novamente'; retry.addEventListener('click', () => retryConversationMessage(record));
+        state.append(' · ', retry);
+      }
+    }
+    body.append(state);
+  }
+  if ((record.reactions || []).length > 0) {
+    const reactions = document.createElement('div'); reactions.className = 'message-reactions';
+    (record.reactions || []).forEach((reaction) => {
+      const chip = document.createElement('button'); chip.type = 'button';
+      chip.className = `reaction-chip${reaction.reacted ? ' reacted' : ''}`;
+      chip.textContent = `${reaction.emoji} ${reaction.count}`;
+      chip.setAttribute('aria-label', `${reaction.emoji}, ${reaction.count} reação(ões)`);
+      chip.addEventListener('click', () => toggleMessageReaction(record, reaction.emoji));
+      reactions.append(chip);
+    });
+    body.append(reactions);
+  }
+  article.append(avatar, body);
   article.setAttribute('aria-label', `${sender}, ${time.textContent}: ${text.textContent}`);
+  article.addEventListener('contextmenu', (event) => { event.preventDefault(); showMessageContextMenu(record, event.clientX, event.clientY); });
   return article;
+}
+let pendingReply = null;
+function setPendingReply(record) {
+  pendingReply = record || null;
+  const box = document.querySelector('#replying-to');
+  if (!box) return;
+  box.hidden = !pendingReply;
+  if (pendingReply) {
+    document.querySelector('#replying-to-name').textContent = isOwnMessage(pendingReply) ? currentProfile.displayName : (pendingReply.sender || 'Mensagem');
+    document.querySelector('#replying-to-text').textContent = pendingReply.text || '';
+    document.querySelector('#message-input').focus();
+  }
+}
+function beginReply(record) {
+  if (!record.id) { showToast('Só é possível responder a uma mensagem já sincronizada.'); return; }
+  setPendingReply(record);
+}
+document.querySelector('#cancel-reply')?.addEventListener('click', () => setPendingReply(null));
+const messageContextMenu = document.querySelector('#message-context-menu');
+let contextMessage = null;
+function showMessageContextMenu(record, x, y) {
+  contextMessage = record;
+  messageContextMenu.replaceChildren();
+  const addAction = (label, action, className = '') => {
+    const button = document.createElement('button'); button.type = 'button'; button.role = 'menuitem'; button.textContent = label;
+    if (className) button.className = className;
+    button.addEventListener('click', () => { messageContextMenu.hidden = true; action(); });
+    messageContextMenu.append(button);
+  };
+  const addReactions = document.createElement('div'); addReactions.className = 'context-reactions';
+  ['👍','❤️','😂','😮','😢','🎉'].forEach((emoji) => {
+    const button = document.createElement('button'); button.type = 'button'; button.textContent = emoji; button.title = `Reagir com ${emoji}`;
+    button.addEventListener('click', () => { messageContextMenu.hidden = true; toggleMessageReaction(record, emoji); });
+    addReactions.append(button);
+  });
+  messageContextMenu.append(addReactions);
+  addAction('Responder', () => beginReply(record));
+  addAction('Compartilhar', () => openMessageShare(record));
+  if (isOwnMessage(record) && !String(record.userId || '').startsWith('testbot:')) {
+    addAction('Editar mensagem', () => openMessageEdit(record));
+    addAction('Apagar mensagem', () => openMessageDelete(record), 'destructive');
+  } else if (record.userId && !String(record.userId).startsWith('testbot:')) {
+    addAction('Denunciar', () => openReportDialog({
+      userId: record.userId, displayName: record.sender || 'Usuário', messageId: record.id || null,
+      view: currentView, with: currentView === 'dm' ? activeDmUser?.id : null,
+      communityId: currentView === 'community' ? currentCommunityId : null,
+      channelId: currentView === 'community' ? `text-${document.querySelector('.channel.active')?.dataset.channel || 'geral'}` : null,
+    }), 'destructive');
+  }
+  messageContextMenu.hidden = false;
+  const bounds = messageContextMenu.getBoundingClientRect();
+  messageContextMenu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - bounds.width - 8))}px`;
+  messageContextMenu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - bounds.height - 8))}px`;
+}
+document.addEventListener('pointerdown', (event) => { if (!messageContextMenu.contains(event.target)) messageContextMenu.hidden = true; });
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape') messageContextMenu.hidden = true; });
+function showPersonContextMenu(person, x, y) {
+  messageContextMenu.replaceChildren();
+  const button = document.createElement('button'); button.type = 'button'; button.setAttribute('role', 'menuitem'); button.className = 'destructive'; button.textContent = 'Denunciar';
+  button.addEventListener('click', () => { messageContextMenu.hidden = true; openReportDialog({ userId: person.id, displayName: person.displayName, view: 'dm', with: person.id }); });
+  messageContextMenu.append(button); messageContextMenu.hidden = false;
+  const bounds = messageContextMenu.getBoundingClientRect();
+  messageContextMenu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - bounds.width - 8))}px`;
+  messageContextMenu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - bounds.height - 8))}px`;
+}
+let pendingReport = null;
+const reportDialog = document.querySelector('#report-dialog');
+function openReportDialog(target) {
+  if (!currentAccount) { showToast('Entre na sua conta para enviar uma denúncia.'); return; }
+  pendingReport = target;
+  document.querySelector('#report-target-label').textContent = target.messageId
+    ? `Mensagem de ${target.displayName}` : `Perfil de ${target.displayName}`;
+  document.querySelector('#report-details').value = '';
+  document.querySelector('#report-reason').value = 'abuse';
+  reportDialog.showModal();
+}
+document.querySelector('#report-cancel').addEventListener('click', () => reportDialog.close());
+document.querySelector('#report-submit').addEventListener('click', async () => {
+  if (!pendingReport) return;
+  const submit = document.querySelector('#report-submit'); submit.disabled = true;
+  try {
+    await accountRequest('/reports', { method: 'POST', body: JSON.stringify({
+      targetUserId: pendingReport.userId, messageId: pendingReport.messageId || null,
+      with: pendingReport.with || null, communityId: pendingReport.communityId || null,
+      channelId: pendingReport.channelId || null, reason: document.querySelector('#report-reason').value,
+      details: document.querySelector('#report-details').value.trim(),
+    }) });
+    reportDialog.close(); showToast('Denúncia enviada para análise.');
+  } catch (error) { showToast(accountErrorMessage(error)); }
+  finally { submit.disabled = false; }
+});
+const messageShareDialog = document.querySelector('#message-share-dialog');
+const messageShareFriend = document.querySelector('#message-share-friend');
+let sharedMessageTarget = null;
+function openMessageShare(record) {
+  if (!currentAccount) { showToast('Entre na sua conta para compartilhar mensagens.'); return; }
+  if (!friendsState.friends.length) { showToast('Adicione um amigo antes de compartilhar uma mensagem.'); return; }
+  sharedMessageTarget = record;
+  messageShareFriend.replaceChildren();
+  friendsState.friends.forEach((friend) => {
+    const option = document.createElement('option'); option.value = friend.id; option.textContent = `${friend.displayName} · @${friend.username}#${friend.tag}`;
+    messageShareFriend.append(option);
+  });
+  messageShareDialog.showModal();
+}
+document.querySelector('#message-share-cancel').addEventListener('click', () => messageShareDialog.close());
+document.querySelector('#message-share-send').addEventListener('click', async () => {
+  const record = sharedMessageTarget;
+  const friend = friendsState.friends.find((item) => item.id === messageShareFriend.value);
+  if (!record || !friend) return;
+  const sender = isOwnMessage(record) ? currentProfile.displayName : (record.sender || 'VOXEN');
+  const text = `↗ ${sender}: ${record.text || ''}`.slice(0, 4000);
+  try {
+    await accountRequest('/dms', { method: 'POST', body: JSON.stringify({ id: crypto.randomUUID(), to: friend.id, text }) });
+    messageShareDialog.close(); showToast(`Mensagem compartilhada com ${friend.displayName}.`);
+  } catch (error) { showToast(accountErrorMessage(error)); }
+});
+let messageActionTarget = null;
+const messageEditDialog = document.querySelector('#message-edit-dialog');
+const messageEditInput = document.querySelector('#message-edit-input');
+const messageDeleteDialog = document.querySelector('#message-delete-dialog');
+function openMessageEdit(record) {
+  messageActionTarget = { record, key: activeConversationKey, view: currentView, dmUserId: activeDmUser?.id, communityId: currentCommunityId, channel: document.querySelector('.channel.active')?.dataset.channel || 'geral' };
+  messageEditInput.value = record.text || '';
+  messageEditDialog.showModal();
+  messageEditInput.focus();
+  messageEditInput.setSelectionRange(messageEditInput.value.length, messageEditInput.value.length);
+}
+function openMessageDelete(record) {
+  messageActionTarget = { record, key: activeConversationKey, view: currentView, dmUserId: activeDmUser?.id, communityId: currentCommunityId, channel: document.querySelector('.channel.active')?.dataset.channel || 'geral' };
+  messageDeleteDialog.showModal();
+}
+document.querySelector('#message-edit-cancel').addEventListener('click', () => messageEditDialog.close());
+document.querySelector('#message-delete-cancel').addEventListener('click', () => messageDeleteDialog.close());
+document.querySelector('#message-edit-save').addEventListener('click', () => updateOwnMessage());
+document.querySelector('#message-delete-confirm').addEventListener('click', () => deleteOwnMessage());
+async function updateOwnMessage() {
+  const target = messageActionTarget;
+  const text = messageEditInput.value.trim();
+  if (!target || !text || text.length > 4000) { showToast('A mensagem precisa ter entre 1 e 4000 caracteres.'); return; }
+  const { record, key, view, dmUserId, communityId, channel } = target;
+  try {
+    if (record.id && currentAccount && (view === 'dm' || cloudBackendEnabled())) {
+      if (view === 'dm') await accountRequest('/dms/edit', { method: 'POST', body: JSON.stringify({ with: dmUserId, messageId: record.id, text }) });
+      else {
+        await accountRequest(`/communities/${encodeURIComponent(communityId)}/messages`, { method: 'PATCH', body: JSON.stringify({ channelId: `text-${channel}`, messageId: record.id, text }) });
+      }
+    }
+    const saved = (localMessages[key] || []).find((message) => (message.id || message.localId) === (record.id || record.localId));
+    if (saved) { saved.text = text; saved.editedAt = Date.now(); }
+    saveLocalMessages(); messageEditDialog.close();
+    if (key === activeConversationKey) renderMessages(currentView === 'dm' ? `@${activeDmUser?.username}#${activeDmUser?.tag}` : `# ${document.querySelector('.channel.active')?.dataset.channel || ''}`, '');
+  } catch (error) { showToast(accountErrorMessage(error)); }
+}
+async function deleteOwnMessage() {
+  const target = messageActionTarget;
+  if (!target) return;
+  const { record, key, view, dmUserId, communityId, channel } = target;
+  try {
+    if (record.id && currentAccount && (view === 'dm' || cloudBackendEnabled())) {
+      if (view === 'dm') await accountRequest('/dms/delete', { method: 'POST', body: JSON.stringify({ with: dmUserId, messageId: record.id }) });
+      else {
+        await accountRequest(`/communities/${encodeURIComponent(communityId)}/messages`, { method: 'DELETE', body: JSON.stringify({ channelId: `text-${channel}`, messageId: record.id }) });
+      }
+    }
+    localMessages[key] = (localMessages[key] || []).filter((message) => message !== record && message.id !== record.id && message.localId !== record.localId);
+    saveLocalMessages(); messageDeleteDialog.close();
+    if (key === activeConversationKey) renderMessages(currentView === 'dm' ? `@${activeDmUser?.username}#${activeDmUser?.tag}` : `# ${document.querySelector('.channel.active')?.dataset.channel || ''}`, '');
+  } catch (error) { showToast(accountErrorMessage(error)); }
+}
+async function toggleMessageReaction(record, emoji) {
+  if (!record.id) {
+    const reactions = record.reactions || (record.reactions = []);
+    const entry = reactions.find((reaction) => reaction.emoji === emoji);
+    if (entry) {
+      if (entry.reacted) { entry.count--; entry.reacted = false; }
+      else { entry.count++; entry.reacted = true; }
+      if (entry.count <= 0) reactions.splice(reactions.indexOf(entry), 1);
+    } else reactions.push({ emoji, count: 1, reacted: true });
+    saveLocalMessages();
+    renderMessages(currentView === 'dm' ? `@${activeDmUser?.username}#${activeDmUser?.tag}` : `# ${document.querySelector('.channel.active')?.dataset.channel || ''}`, '');
+    return;
+  }
+  if (!currentAccount) { showToast('Entre na sua conta para reagir.'); return; }
+  const conversationKey = activeConversationKey;
+  const view = currentView;
+  const dmUserId = activeDmUser?.id;
+  const communityId = currentCommunityId;
+  const channel = document.querySelector('.channel.active')?.dataset.channel || 'geral';
+  try {
+    let result;
+    if (view === 'dm' && dmUserId && !activeDmUser?.isTestBot) {
+      result = await accountRequest('/dms/reactions', { method: 'POST', body: JSON.stringify({ with: dmUserId, messageId: record.id, emoji }) });
+    } else if (view === 'community' && communityId) {
+      result = await accountRequest(`/communities/${encodeURIComponent(communityId)}/reactions`, { method: 'POST', body: JSON.stringify({ channelId: `text-${channel}`, messageId: record.id, emoji }) });
+    } else { showToast('Reações não estão disponíveis nesta conversa.'); return; }
+    const stored = localMessages[conversationKey] || [];
+    const target = stored.find((message) => message.id === record.id);
+    if (target) target.reactions = result.reactions;
+    saveLocalMessages();
+    if (conversationKey === activeConversationKey) {
+      const title = view === 'dm' ? `@${activeDmUser?.username}#${activeDmUser?.tag}` : `# ${channel}`;
+      renderMessages(title, view === 'dm' ? `Conversa direta com ${activeDmUser?.displayName || ''}.` : 'Canal de texto da comunidade.');
+    }
+  } catch (error) { showToast(accountErrorMessage(error)); }
 }
 function createWelcome(title, description) {
   const block = document.createElement('div'); block.className = 'welcome-block';
@@ -938,7 +1376,11 @@ function createWelcome(title, description) {
   block.append(icon, eyebrow, heading, text, rule); return block;
 }
 function renderMessages(title, description) {
-  messageScroll.replaceChildren();
+  const olderButton = document.querySelector('#load-older-messages');
+  olderButton.hidden = messageHistoryPage.key !== activeConversationKey || !messageHistoryPage.hasMore;
+  olderButton.disabled = messageHistoryPage.loading;
+  olderButton.textContent = messageHistoryPage.loading ? 'Carregando…' : 'Carregar mensagens anteriores';
+  messageScroll.replaceChildren(olderButton);
   messageScroll.append(createWelcome(title, description));
   const saved = localMessages[activeConversationKey] || [];
   let previous = null;
@@ -961,6 +1403,20 @@ function appendLocalConversationMessage(key, record) {
   messageScroll.append(makeMessage(record, grouped));
   messageScroll.scrollTo({ top: messageScroll.scrollHeight, behavior: 'smooth' });
 }
+function replaceLocalConversationMessage(key, localId, replacement) {
+  const records = (localMessages[key] || []).filter((record) => record.localId !== localId && (!replacement.id || record.id !== replacement.id));
+  records.push(replacement);
+  records.sort((first, second) => messageTimestamp(first) - messageTimestamp(second));
+  localMessages[key] = records;
+  saveLocalMessages();
+  if (key === activeConversationKey && !messageScroll.hidden) {
+    const wasAtBottom = messageScroll.scrollHeight - messageScroll.scrollTop - messageScroll.clientHeight < 80;
+    const previousScrollTop = messageScroll.scrollTop;
+    renderMessages(currentView === 'dm' ? `@${activeDmUser?.username}#${activeDmUser?.tag}` : `# ${document.querySelector('.channel.active')?.dataset.channel || ''}`,
+      currentView === 'dm' ? `Conversa direta com ${activeDmUser?.displayName || ''}.` : 'Canal de texto da comunidade.');
+    messageScroll.scrollTop = wasAtBottom ? messageScroll.scrollHeight : previousScrollTop;
+  }
+}
 function scheduleTestBotReplies(botIds, key) {
   botIds.map(testBotById).filter(Boolean).forEach((bot, index) => {
     window.setTimeout(() => {
@@ -980,8 +1436,16 @@ function renderChannels() {
   (community?.channels || []).forEach((channel) => {
     const button = document.createElement('button');
     button.className = 'channel'; button.dataset.channel = channel;
+    if (activeConversationKey === getKey(community.id, channel)) button.classList.add('active');
     const hash = document.createElement('span'); hash.className = 'hash'; hash.textContent = '#';
     button.append(hash, document.createTextNode(` ${channel}`));
+    const unreadCount = Number(communityUnreadCounts[community.id]?.[`text-${channel}`] ?? 0);
+    if (unreadCount > 0) {
+      const badge = document.createElement('span'); badge.className = 'channel-unread';
+      badge.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
+      badge.setAttribute('aria-label', `${unreadCount} mensagens não lidas`);
+      button.append(badge);
+    }
     list.append(button);
   });
 }
@@ -1087,6 +1551,7 @@ function showProfileDetails(profile, bannerUrl = '') {
     else media.alt = 'Banner do perfil';
     if (profile.bannerCrop) applyMediaCrop(media, profile.bannerCrop);
     banner.append(media);
+    appendBannerTransition(banner, normalizeBannerEffect(profile.bannerEffect));
   }
   const avatar = document.createElement('div'); avatar.className = 'avatar profile-detail-avatar';
   setImagePreview(avatar, profile.avatar || '', (profile.displayName || '?').slice(0, 1).toUpperCase(), profile.avatarCrop);
@@ -1219,11 +1684,13 @@ function openCommunity(communityId, channel = 'geral') {
   document.querySelector('#voice-widget-name').textContent = getSelectedVoiceChannel()?.name.toLocaleUpperCase() || 'VOZ';
   if (voiceRoom.joined && activeVoiceCommunityId === currentCommunityId) voiceRoom.publishParticipants();
   document.querySelector('#open-dms').classList.remove('selected');
+  refreshCommunityUnread(communityId).catch(() => {});
   selectChannel(channel, false);
 }
 function selectChannel(channel, announce = true) {
   const community = communities.find((item) => item.id === currentCommunityId);
   if (!community || !community.channels.includes(channel)) return;
+  setPendingReply(null);
   activeConversationKey = getKey(currentCommunityId, channel);
   voiceCallViewActive = false; document.querySelector('#voice-call-view').hidden = true; messageScroll.hidden = false;
   document.querySelectorAll('.channel').forEach((item) => item.classList.toggle('active', item.dataset.channel === channel));
@@ -1245,22 +1712,72 @@ async function refreshCommunityMessages(initial = false) {
   const channel = document.querySelector('.channel.active')?.dataset.channel;
   if (!currentAccount || !community?.ownerId || currentView !== 'community' || !channel) return;
   const key = getKey(community.id, channel);
-  const query = new URLSearchParams({ channel: `text-${channel}` });
+  const query = new URLSearchParams({ channel: `text-${channel}`, limit: '50' });
   const result = await accountRequest(`/communities/${encodeURIComponent(community.id)}/messages?${query}`);
   const messages = Array.isArray(result.messages) ? result.messages : [];
-  if (initial || activeConversationKey !== key) {
-    const localOnlyMessages = (localMessages[key] || []).filter((message) => !message.id);
-    localMessages[key] = [...localOnlyMessages, ...messages].sort((first, second) => messageTimestamp(first) - messageTimestamp(second));
-    activeCloudMessageIds = new Set(messages.map((message) => message.id));
+  if (activeConversationKey !== key) return;
+  const signature = messages.map((message) => `${message.id}:${message.text}:${message.editedAt || ''}:${JSON.stringify(message.replyTo || null)}:${JSON.stringify(message.reactions || [])}`).join('|');
+  if (initial || !messageHistoryPage.loaded || messageHistoryPage.key !== key) {
+    const cached = localMessages[key] || [];
+    const latestIds = new Set(messages.map((message) => message.id));
+    const cachedOlder = cached.filter((message) => message.id && !latestIds.has(message.id));
+    const localOnlyMessages = cached.filter((message) => !message.id && !latestIds.has(message.localId));
+    localMessages[key] = [...cachedOlder, ...localOnlyMessages, ...messages]
+      .filter((message, index, rows) => !message.id || rows.findIndex((candidate) => candidate.id === message.id) === index)
+      .sort((first, second) => messageTimestamp(first) - messageTimestamp(second));
+    activeCloudMessageIds = new Set(localMessages[key].map((message) => message.id).filter(Boolean));
+    const oldestLoaded = localMessages[key].find((message) => message.id);
+    messageHistoryPage = { key, hasMore: Boolean(result.hasMore), cursor: oldestLoaded ? { before: messageTimestamp(oldestLoaded), beforeId: oldestLoaded.id } : result.nextCursor || null, loading: false, loaded: true };
+    communityMessagesSignature = signature;
     saveLocalMessages();
-    if (activeConversationKey === key) renderMessages(`# ${channel}`, `Canal de texto da comunidade ${community.name}.`);
+    renderMessages(`# ${channel}`, `Canal de texto da comunidade ${community.name}.`);
+    await markCommunityChannelRead(key, community.id, `text-${channel}`, localMessages[key]);
     return;
   }
+  if (signature !== communityMessagesSignature) {
+    const byId = new Map(messages.map((message) => [message.id, message]));
+    (localMessages[key] || []).forEach((message) => {
+      const fresh = byId.get(message.id);
+      if (fresh) { message.text = fresh.text; message.editedAt = fresh.editedAt || null; message.replyTo = fresh.replyTo || null; message.reactions = fresh.reactions || []; }
+    });
+    communityMessagesSignature = signature;
+    saveLocalMessages();
+    renderMessages(`# ${channel}`, `Canal de texto da comunidade ${community.name}.`);
+  }
+  let receivedNew = false;
   for (const message of messages) {
     if (activeCloudMessageIds.has(message.id)) continue;
     activeCloudMessageIds.add(message.id);
-    appendLocalConversationMessage(key, message);
+    receivedNew = true;
+    const pending = (localMessages[key] || []).find((record) => record.localId === message.id);
+    if (pending) replaceLocalConversationMessage(key, pending.localId, { ...message, isMe: message.userId === currentAccount.id,
+      time: displayTime(message.createdAt), deliveryState: 'sent' });
+    else appendLocalConversationMessage(key, message);
   }
+  if (receivedNew) await markCommunityChannelRead(key, community.id, `text-${channel}`, localMessages[key]);
+}
+async function refreshCommunityUnread(communityId) {
+  if (!currentAccount || !cloudBackendEnabled() || !communityId) return;
+  const { unread } = await accountRequest(`/communities/${encodeURIComponent(communityId)}/unread`);
+  communityUnreadCounts[communityId] = unread && typeof unread === 'object' ? unread : {};
+  if (currentView === 'community' && currentCommunityId === communityId) renderChannels();
+}
+async function markCommunityChannelRead(key, communityId, channelId, messages = []) {
+  if (!currentAccount || !cloudBackendEnabled() || !messages.length || currentView !== 'community'
+    || currentCommunityId !== communityId || voiceCallViewActive || messageScroll.hidden
+    || !document.hasFocus() || document.visibilityState !== 'visible') return;
+  const latest = [...messages].reverse().find((message) => message.id);
+  if (!latest || lastReadSubmitted.get(key) === latest.id) return;
+  lastReadSubmitted.set(key, latest.id);
+  try {
+    await accountRequest(`/communities/${encodeURIComponent(communityId)}/read`, {
+      method: 'POST', body: JSON.stringify({ channelId, messageId: latest.id }),
+    });
+    communityUnreadCounts[communityId] ||= {};
+    communityUnreadCounts[communityId][channelId] = 0;
+    if (currentView === 'community' && currentCommunityId === communityId) renderChannels();
+    refreshCommunityUnread(communityId).catch(() => {});
+  } catch { lastReadSubmitted.delete(key); }
 }
 function renderDmList() {
   const list = document.querySelector('#dm-list');
@@ -1278,6 +1795,12 @@ function renderDmList() {
     const name = document.createElement('strong'); name.textContent = friend.displayName;
     const handle = document.createElement('small'); handle.textContent = `@${friend.username}#${friend.tag}`;
     copy.append(name, handle); button.append(avatar, copy);
+    if (Number(friend.unreadCount) > 0) {
+      const unread = document.createElement('span'); unread.className = 'dm-unread-count';
+      unread.textContent = friend.unreadCount > 99 ? '99+' : String(friend.unreadCount);
+      unread.setAttribute('aria-label', `${friend.unreadCount} mensagens não lidas`);
+      button.append(unread);
+    }
     button.addEventListener('click', () => openDirectConversation(friend));
     const profileButton = document.createElement('button'); profileButton.type = 'button'; profileButton.className = 'dm-profile-button';
     profileButton.textContent = 'ⓘ'; profileButton.title = `Ver perfil de ${friend.displayName}`;
@@ -1286,6 +1809,9 @@ function renderDmList() {
       ? showProfileDetails({ displayName: friend.displayName, username: friend.username, tag: 'BOT', bio: 'Bot local para testar mensagens privadas e chamadas.' })
       : openFriendProfile(friend));
     row.append(button, profileButton); list.append(row);
+    if (!friend.isTestBot) row.addEventListener('contextmenu', (event) => {
+      event.preventDefault(); showPersonContextMenu(friend, event.clientX, event.clientY);
+    });
     const activity = createGameActivityElement(friend.activity, true);
     if (activity) { activity.classList.add('friend-game-activity'); row.append(activity); }
   }
@@ -1320,6 +1846,20 @@ async function refreshFriends() {
   try { friendsState = await accountRequest('/friends'); renderDmList(); }
   catch (error) { showToast(accountErrorMessage(error)); }
 }
+async function markDmConversationRead(records = localMessages[activeConversationKey] || []) {
+  if (!currentAccount || !activeDmUser || activeDmUser.isTestBot || currentView !== 'dm'
+    || !document.hasFocus() || document.visibilityState !== 'visible') return;
+  const latest = [...records].reverse().find((message) => message.id && message.userId === activeDmUser.id);
+  if (!latest || lastReadSubmitted.get(activeConversationKey) === latest.id) return;
+  const key = activeConversationKey;
+  lastReadSubmitted.set(key, latest.id);
+  activeDmUser.unreadCount = 0;
+  renderDmList();
+  try {
+    await accountRequest('/dms/read', { method: 'POST', body: JSON.stringify({ with: activeDmUser.id, messageId: latest.id }) });
+    refreshFriends().catch(() => {});
+  } catch { lastReadSubmitted.delete(key); }
+}
 async function respondFriendRequest(requestId, accept) {
   try { await accountRequest('/friends/respond', { method: 'POST', body: JSON.stringify({ requestId, accept }) }); await refreshFriends(); }
   catch (error) { showToast(accountErrorMessage(error)); }
@@ -1338,24 +1878,133 @@ async function refreshDirectConversation() {
     return;
   }
   try {
-    const { messages } = await accountRequest(`/dms?with=${encodeURIComponent(activeDmUser.id)}`);
-    const signature = messages.map((message) => `${message.id}:${message.text}`).join('|');
-    if (signature === dmMessageSignature) return;
+    const conversationKey = activeConversationKey;
+    const { messages, hasMore, nextCursor } = await accountRequest(`/dms?with=${encodeURIComponent(activeDmUser.id)}&limit=50`);
+    if (conversationKey !== activeConversationKey || currentView !== 'dm') return;
+    const signature = messages.map((message) => `${message.id}:${message.text}:${message.editedAt || ''}:${JSON.stringify(message.replyTo || null)}:${JSON.stringify(message.reactions || [])}`).join('|');
+    if (signature === dmMessageSignature) { markDmConversationRead(localMessages[conversationKey] || []); return; }
     const wasAtBottom = messageScroll.scrollHeight - messageScroll.scrollTop - messageScroll.clientHeight < 80;
     const previousScrollTop = messageScroll.scrollTop;
+    const pendingIds = new Set((localMessages[conversationKey] || []).filter((message) => !message.id).map((message) => message.localId));
     const records = messages.map((message) => ({
       sender: message.sender?.displayName || '?', avatar: message.sender?.avatar || '', userId: message.fromId, isMe: message.fromId === currentAccount?.id,
-      text: message.text, createdAt: message.createdAt, time: displayTime(message.createdAt),
+      text: message.text, editedAt: message.editedAt || null, replyTo: message.replyTo || null, reactions: message.reactions || [], createdAt: message.createdAt, time: displayTime(message.createdAt),
+      ...(message.fromId === currentAccount?.id && pendingIds.has(message.id) ? { deliveryState: 'sent' } : {}),
     }));
-    localMessages[activeConversationKey] = records;
+    const cached = localMessages[conversationKey] || [];
+    const latestIds = new Set(records.map((message) => message.id));
+    const cachedOlder = cached.filter((message) => message.id && !latestIds.has(message.id));
+    const unsent = cached.filter((message) => !message.id && message.deliveryState && !latestIds.has(message.localId));
+    localMessages[conversationKey] = [...cachedOlder, ...records, ...unsent]
+      .filter((message, index, rows) => !message.id || rows.findIndex((candidate) => candidate.id === message.id) === index)
+      .sort((first, second) => messageTimestamp(first) - messageTimestamp(second));
+    if (!messageHistoryPage.loaded || messageHistoryPage.key !== conversationKey) {
+      const oldestLoaded = localMessages[conversationKey].find((message) => message.id);
+      messageHistoryPage = { key: conversationKey, hasMore: Boolean(hasMore), cursor: oldestLoaded ? { before: messageTimestamp(oldestLoaded), beforeId: oldestLoaded.id } : nextCursor || null, loading: false, loaded: true };
+    }
     renderMessages(`@${activeDmUser.username}#${activeDmUser.tag}`, `Conversa direta com ${activeDmUser.displayName}.`);
     if (!wasAtBottom) messageScroll.scrollTop = previousScrollTop;
     dmMessageSignature = signature;
+    markDmConversationRead(localMessages[conversationKey] || []);
   } catch (error) { showToast(accountErrorMessage(error)); }
 }
+
+async function loadOlderMessages() {
+  const state = messageHistoryPage;
+  if (!state.hasMore || !state.cursor || state.loading || state.key !== activeConversationKey) return;
+  const key = activeConversationKey;
+  const oldHeight = messageScroll.scrollHeight;
+  const oldTop = messageScroll.scrollTop;
+  state.loading = true;
+  const olderButton = document.querySelector('#load-older-messages');
+  olderButton.disabled = true;
+  olderButton.textContent = 'Carregando…';
+  try {
+    const query = new URLSearchParams({ limit: '50', before: String(state.cursor.before), beforeId: state.cursor.beforeId });
+    let path;
+    if (currentView === 'dm' && activeDmUser && !activeDmUser.isTestBot) {
+      path = `/dms?with=${encodeURIComponent(activeDmUser.id)}&${query}`;
+    } else if (currentView === 'community') {
+      const community = communities.find((item) => item.id === currentCommunityId);
+      const channel = document.querySelector('.channel.active')?.dataset.channel;
+      if (!community?.ownerId || !channel) throw new Error('community_sync_pending');
+      query.set('channel', `text-${channel}`);
+      path = `/communities/${encodeURIComponent(community.id)}/messages?${query}`;
+    } else return;
+    const result = await accountRequest(path);
+    if (key !== activeConversationKey) return;
+    const older = (result.messages || []).map((message) => currentView === 'dm' ? ({
+      id: message.id, sender: message.sender?.displayName || '?', avatar: message.sender?.avatar || '',
+      userId: message.fromId, isMe: message.fromId === currentAccount?.id, text: message.text, editedAt: message.editedAt || null, replyTo: message.replyTo || null, reactions: message.reactions || [],
+      createdAt: message.createdAt, time: displayTime(message.createdAt),
+    }) : ({ ...message, isMe: message.userId === currentAccount?.id, time: displayTime(message.createdAt) }));
+    const existingIds = new Set((localMessages[key] || []).map((message) => message.id).filter(Boolean));
+    const uniqueOlder = older.filter((message) => !existingIds.has(message.id));
+    localMessages[key] = [...uniqueOlder, ...(localMessages[key] || [])].sort((first, second) => messageTimestamp(first) - messageTimestamp(second));
+    if (currentView === 'community') uniqueOlder.forEach((message) => activeCloudMessageIds.add(message.id));
+    messageHistoryPage = { ...state, hasMore: Boolean(result.hasMore), cursor: result.nextCursor || null, loading: false, loaded: true };
+    saveLocalMessages();
+    renderMessages(currentView === 'dm' ? `@${activeDmUser.username}#${activeDmUser.tag}` : `# ${document.querySelector('.channel.active')?.dataset.channel || ''}`,
+      currentView === 'dm' ? `Conversa direta com ${activeDmUser.displayName}.` : 'Canal de texto da comunidade.');
+    messageScroll.scrollTop = oldTop + (messageScroll.scrollHeight - oldHeight);
+  } catch (error) {
+    if (key === activeConversationKey) {
+      messageHistoryPage = { ...state, loading: false };
+      renderMessages(currentView === 'dm' ? `@${activeDmUser?.username}#${activeDmUser?.tag}` : `# ${document.querySelector('.channel.active')?.dataset.channel || ''}`,
+        currentView === 'dm' ? `Conversa direta com ${activeDmUser?.displayName || ''}.` : 'Canal de texto da comunidade.');
+      showToast(accountErrorMessage(error));
+    }
+  }
+}
+document.querySelector('#load-older-messages').addEventListener('click', loadOlderMessages);
+
+async function retryConversationMessage(record) {
+  if (!record?.localId || !record.retryTarget) return;
+  const key = activeConversationKey;
+  const target = record.retryTarget;
+  record.deliveryState = 'sending';
+  replaceLocalConversationMessage(record.conversationKey, record.localId, record);
+  try {
+    let saved;
+    if (target.type === 'dm') {
+      const result = await accountRequest('/dms', { method: 'POST', body: JSON.stringify({ id: record.localId, to: target.to, text: record.text, replyToId: target.replyToId || null }) });
+      saved = result.message;
+      saved = { id: saved.id, sender: saved.sender?.displayName || record.sender, avatar: saved.sender?.avatar || '',
+        userId: saved.fromId, isMe: true, text: saved.text, replyTo: saved.replyTo || record.replyTo, createdAt: saved.createdAt, time: displayTime(saved.createdAt), deliveryState: 'sent' };
+    } else {
+      const result = await accountRequest(`/communities/${encodeURIComponent(target.communityId)}/messages`, {
+        method: 'POST', body: JSON.stringify({ id: record.localId, channelId: target.channelId, text: record.text, replyToId: target.replyToId || null }),
+      });
+      saved = { ...result.message, replyTo: result.message.replyTo || record.replyTo, isMe: true, time: displayTime(result.message.createdAt), color: 'self', deliveryState: 'sent' };
+      if (record.conversationKey === activeConversationKey) activeCloudMessageIds.add(saved.id);
+    }
+    replaceLocalConversationMessage(record.conversationKey, record.localId, saved);
+  } catch (error) {
+    record.deliveryState = 'failed';
+    replaceLocalConversationMessage(record.conversationKey, record.localId, record);
+    if (key === record.conversationKey) showToast(accountErrorMessage(error));
+  }
+}
+
+function queueCloudMessage({ key, text, target }) {
+  const now = Date.now();
+  const localId = crypto.randomUUID();
+  const record = {
+    localId, conversationKey: key, sender: currentProfile.displayName, avatar: currentProfile.avatar || '',
+    userId: currentAccount?.id || currentProfile.username, isMe: true, text, createdAt: now,
+    time: displayTime(now), color: 'self', deliveryState: 'sending', retryTarget: target,
+    ...(pendingReply ? { replyTo: { id: pendingReply.id || pendingReply.localId, sender: isOwnMessage(pendingReply) ? currentProfile.displayName : (pendingReply.sender || 'Mensagem'), text: pendingReply.text || '' } } : {}),
+  };
+  if (pendingReply) record.retryTarget = { ...target, replyToId: pendingReply.id || null };
+  setPendingReply(null);
+  appendLocalConversationMessage(key, record);
+  retryConversationMessage(record);
+}
 function openDirectConversation(friend) {
+  setPendingReply(null);
   if (!currentAccount && !friend.isTestBot) { document.querySelector('#account-dialog').showModal(); return; }
   activeDmUser = friend; activeConversationKey = friend.isTestBot ? `testbot:${friend.botId}` : `dm:${friend.id}`; dmMessageSignature = '';
+  messageHistoryPage = { key: activeConversationKey, hasMore: false, cursor: null, loading: false, loaded: Boolean(friend.isTestBot) };
   clearInterval(dmRefreshTimer);
   document.querySelector('#composer-wrap').hidden = false;
   document.querySelector('#message-input').placeholder = `Mensagem para @${friend.username}`;
@@ -1869,6 +2518,9 @@ const profileDialog = document.querySelector('#settings-dialog');
 const profileImageInput = document.querySelector('#profile-image-input');
 const profileBannerInput = document.querySelector('#profile-banner-input');
 const profileBannerEffectInput = document.querySelector('#profile-banner-effect');
+const themeBackgroundInput = document.querySelector('#theme-background-input');
+const themeBaseColorInput = document.querySelector('#theme-base-color');
+const themeAccentColorInput = document.querySelector('#theme-accent-color');
 let profileAvatarDraft = currentProfile.avatar;
 let profileAvatarCropDraft = normalizeCrop(currentProfile.avatarCrop);
 let profileBannerCropDraft = normalizeCrop(currentProfile.bannerCrop);
@@ -1876,14 +2528,35 @@ let profileFieldsLoaded = false;
 let profilePresenceDraft = normalizePresenceStatus(currentProfile.presenceStatus);
 function selectSettingsTab(tabName) {
   const audioSelected = tabName === 'audio';
+  const profileSelected = tabName === 'profile';
   document.querySelector('#settings-audio-tab').classList.toggle('active', audioSelected);
   document.querySelector('#settings-audio-tab').setAttribute('aria-selected', String(audioSelected));
-  document.querySelector('#settings-profile-tab').classList.toggle('active', !audioSelected);
-  document.querySelector('#settings-profile-tab').setAttribute('aria-selected', String(!audioSelected));
+  document.querySelector('#settings-profile-tab').classList.toggle('active', profileSelected);
+  document.querySelector('#settings-profile-tab').setAttribute('aria-selected', String(profileSelected));
+  document.querySelector('#settings-config-tab').classList.toggle('active', !audioSelected && !profileSelected);
+  document.querySelector('#settings-config-tab').setAttribute('aria-selected', String(!audioSelected && !profileSelected));
   document.querySelector('#settings-audio-panel').hidden = !audioSelected;
-  document.querySelector('#settings-profile-panel').hidden = audioSelected;
-  if (!audioSelected && !profileFieldsLoaded) populateProfileFields();
-  if (!audioSelected && (micTestPending || micTestStream)) stopMicrophoneTest();
+  document.querySelector('#settings-profile-panel').hidden = !profileSelected;
+  document.querySelector('#settings-config-panel').hidden = audioSelected || profileSelected;
+  if (profileSelected && !profileFieldsLoaded) populateProfileFields();
+  if (profileSelected && (micTestPending || micTestStream)) stopMicrophoneTest();
+  if (!audioSelected) renderAccountSettings();
+}
+function renderAccountSettings() {
+  const fields = document.querySelector('#account-config-fields');
+  if (!fields) return;
+  const signedIn = Boolean(currentAccount);
+  if (!signedIn) accountEmailVisible = false;
+  fields.hidden = !signedIn;
+  document.querySelector('#account-logout').hidden = !signedIn;
+  document.querySelector('#settings-account-email').textContent = signedIn
+    ? (accountEmailVisible ? currentAccount.email || 'E-mail indisponível' : '••••••••••••')
+    : 'Entre na sua conta para ver o e-mail.';
+  const visibilityButton = document.querySelector('#toggle-account-email');
+  visibilityButton.setAttribute('aria-label', accountEmailVisible ? 'Ocultar e-mail' : 'Mostrar e-mail');
+  visibilityButton.title = accountEmailVisible ? 'Ocultar e-mail' : 'Mostrar e-mail';
+  visibilityButton.dataset.visible = String(accountEmailVisible);
+  document.querySelector('#change-password-open').disabled = !signedIn;
 }
 function populateProfileFields() {
   document.querySelector('#profile-display-input').value = currentProfile.displayName;
@@ -1892,6 +2565,7 @@ function populateProfileFields() {
   document.querySelector('#profile-bio-input').value = currentProfile.bio;
   profilePresenceDraft = normalizePresenceStatus(currentProfile.presenceStatus);
   renderPresenceOptions();
+  renderThemeSettings();
   const now = new Date();
   document.querySelector('#profile-birthdate-input').max = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   document.querySelector('#server-nickname-field').hidden = !currentCommunityId;
@@ -1909,6 +2583,36 @@ function populateProfileFields() {
   profileBannerDraftUrl = '';
   renderProfileBannerPreview();
   profileFieldsLoaded = true;
+}
+function renderThemeBackgroundPreview(url = '', type = 'image') {
+  const preview = document.querySelector('#theme-background-preview');
+  if (themeBackgroundPreviewUrl && themeBackgroundPreviewUrl !== url) URL.revokeObjectURL(themeBackgroundPreviewUrl);
+  themeBackgroundPreviewUrl = url && url !== themeBackgroundDraftUrl ? url : '';
+  preview.replaceChildren();
+  if (!url) { const label = document.createElement('span'); label.textContent = 'Prévia do fundo'; preview.append(label); return; }
+  const media = document.createElement(type === 'video' ? 'video' : 'img');
+  media.src = url;
+  if (media instanceof HTMLVideoElement) { media.autoplay = true; media.loop = true; media.muted = true; media.playsInline = true; }
+  else media.alt = '';
+  const shade = document.createElement('span'); shade.className = 'theme-preview-shade'; shade.textContent = 'Prévia com camada de contraste';
+  preview.append(media, shade);
+}
+async function renderThemeSettings() {
+  themeBaseColorInput.value = localTheme.base;
+  themeAccentColorInput.value = localTheme.accent;
+  document.querySelector('#theme-background-input').value = '';
+  themeBackgroundRemoved = false;
+  themeBackgroundDraftBlob = null;
+  if (themeBackgroundDraftUrl) URL.revokeObjectURL(themeBackgroundDraftUrl);
+  themeBackgroundDraftUrl = '';
+  applyLocalTheme(localTheme, false);
+  if (localTheme.name === 'custom' && localTheme.backgroundId) {
+    try {
+      const blob = await loadThemeBackgroundBlob();
+      if (blob) renderThemeBackgroundPreview(URL.createObjectURL(blob), localTheme.backgroundType);
+      else renderThemeBackgroundPreview();
+    } catch { renderThemeBackgroundPreview(); }
+  } else renderThemeBackgroundPreview();
 }
 function setCropControls(prefix, crop) {
   for (const key of ['zoom', 'x', 'y']) {
@@ -1943,6 +2647,40 @@ for (const [prefix, key] of [['profile-avatar', 'avatar'], ['profile-banner', 'b
 }
 document.querySelector('#settings-audio-tab').addEventListener('click', () => selectSettingsTab('audio'));
 document.querySelector('#settings-profile-tab').addEventListener('click', () => selectSettingsTab('profile'));
+document.querySelector('#settings-config-tab').addEventListener('click', () => selectSettingsTab('config'));
+document.querySelector('#toggle-account-email').addEventListener('click', () => {
+  accountEmailVisible = !accountEmailVisible;
+  renderAccountSettings();
+});
+document.querySelector('#change-password-open').addEventListener('click', () => {
+  if (!currentAccount) return;
+  const panel = document.querySelector('#password-change-panel');
+  panel.hidden = false;
+  document.querySelector('#current-password-input').focus();
+});
+document.querySelector('#cancel-password-change').addEventListener('click', () => {
+  document.querySelector('#password-change-panel').hidden = true;
+  for (const id of ['current-password-input', 'new-password-input', 'confirm-password-input']) document.querySelector(`#${id}`).value = '';
+  const feedback = document.querySelector('#password-change-feedback'); feedback.hidden = true; feedback.textContent = '';
+});
+document.querySelector('#save-password-change').addEventListener('click', async () => {
+  const currentPassword = document.querySelector('#current-password-input').value;
+  const newPassword = document.querySelector('#new-password-input').value;
+  const confirmation = document.querySelector('#confirm-password-input').value;
+  const feedback = document.querySelector('#password-change-feedback');
+  const submit = document.querySelector('#save-password-change');
+  const showPasswordError = (message) => { feedback.textContent = message; feedback.hidden = false; };
+  if (!currentPassword) { showPasswordError('Digite sua senha atual.'); return; }
+  if (newPassword.length < 8 || newPassword.length > 128) { showPasswordError('A nova senha precisa ter de 8 a 128 caracteres.'); return; }
+  if (newPassword !== confirmation) { showPasswordError('A confirmação não corresponde à nova senha.'); return; }
+  submit.disabled = true; feedback.hidden = true;
+  try {
+    await accountRequest('/auth/password', { method: 'POST', body: JSON.stringify({ currentPassword, newPassword }) });
+    document.querySelector('#cancel-password-change').click();
+    showToast('Senha alterada com sucesso.');
+  } catch (error) { showPasswordError(accountErrorMessage(error)); }
+  finally { submit.disabled = false; }
+});
 function renderPresenceOptions() {
   document.querySelectorAll('[data-presence-option]').forEach((button) => {
     const selected = button.dataset.presenceOption === profilePresenceDraft;
@@ -1950,6 +2688,47 @@ function renderPresenceOptions() {
     button.setAttribute('aria-pressed', String(selected));
   });
 }
+document.querySelectorAll('[data-color-theme]').forEach((button) => button.addEventListener('click', () => {
+  applyLocalTheme({ ...localTheme, name: button.dataset.colorTheme });
+}));
+themeBackgroundInput.addEventListener('change', () => {
+  const file = themeBackgroundInput.files?.[0];
+  if (!file) return;
+  const isVideo = ['video/mp4', 'video/webm'].includes(file.type) || /\.(mp4|webm)$/i.test(file.name);
+  const isImage = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type) || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+  if (!isVideo && !isImage) { themeBackgroundInput.value = ''; showToast('Escolha uma imagem, GIF ou vídeo MP4/WebM.'); return; }
+  if (file.size > 40 * 1024 * 1024) { themeBackgroundInput.value = ''; showToast('O fundo precisa ter até 40 MB.'); return; }
+  if (themeBackgroundDraftUrl) URL.revokeObjectURL(themeBackgroundDraftUrl);
+  themeBackgroundDraftBlob = file;
+  themeBackgroundDraftType = isVideo ? 'video' : 'image';
+  themeBackgroundDraftUrl = URL.createObjectURL(file);
+  themeBackgroundRemoved = false;
+  renderThemeBackgroundPreview(themeBackgroundDraftUrl, themeBackgroundDraftType);
+});
+document.querySelector('#clear-theme-background').addEventListener('click', () => {
+  themeBackgroundInput.value = '';
+  if (themeBackgroundDraftUrl) URL.revokeObjectURL(themeBackgroundDraftUrl);
+  themeBackgroundDraftUrl = ''; themeBackgroundDraftBlob = null; themeBackgroundRemoved = true;
+  renderThemeBackgroundPreview();
+});
+document.querySelector('#apply-custom-theme').addEventListener('click', async () => {
+  try {
+    if (themeBackgroundDraftBlob) await saveThemeBackgroundBlob(themeBackgroundDraftBlob);
+    else if (themeBackgroundRemoved) await deleteThemeBackgroundBlob();
+    applyLocalTheme({
+      ...localTheme,
+      name: 'custom',
+      base: normalizeThemeColor(themeBaseColorInput.value, '#22202a'),
+      accent: normalizeThemeColor(themeAccentColorInput.value, '#ad91ff'),
+      backgroundId: themeBackgroundRemoved ? '' : themeBackgroundDraftBlob || localTheme.backgroundId ? 'local-theme-background' : '',
+      backgroundType: themeBackgroundDraftBlob ? themeBackgroundDraftType : localTheme.backgroundType,
+    });
+    if (themeBackgroundDraftUrl) URL.revokeObjectURL(themeBackgroundDraftUrl);
+    themeBackgroundDraftUrl = ''; themeBackgroundDraftBlob = null; themeBackgroundRemoved = false;
+    await renderThemeSettings();
+    showToast('Tema personalizado aplicado só neste dispositivo.');
+  } catch (error) { showToast(error.message || 'Não foi possível aplicar o tema.'); }
+});
 document.querySelectorAll('[data-presence-option]').forEach((button) => button.addEventListener('click', () => {
   profilePresenceDraft = normalizePresenceStatus(button.dataset.presenceOption);
   currentProfile.presenceStatus = profilePresenceDraft;
@@ -2259,6 +3038,11 @@ document.querySelector('#audio-settings-open').addEventListener('click', async (
   await refreshAudioDevices();
   audioSettingsDialog.showModal();
 });
+document.querySelector('#profile-avatar-small').addEventListener('click', () => {
+  profileFieldsLoaded = false;
+  selectSettingsTab('profile');
+  audioSettingsDialog.showModal();
+});
 document.querySelector('#refresh-audio-devices').addEventListener('click', refreshAudioDevices);
 micTestButton.addEventListener('click', () => {
   if (micTestPending) stopMicrophoneTest('Teste cancelado; o microfone não está sendo captado.');
@@ -2268,7 +3052,12 @@ micTestButton.addEventListener('click', () => {
 inputDeviceSelect.addEventListener('change', () => {
   if (micTestStream) stopMicrophoneTest('Dispositivo alterado. Inicie o teste novamente para conferir este microfone.');
 });
-audioSettingsDialog.addEventListener('close', () => stopMicrophoneTest());
+audioSettingsDialog.addEventListener('close', () => {
+  stopMicrophoneTest();
+  accountEmailVisible = false;
+  renderAccountSettings();
+  document.querySelector('#cancel-password-change').click();
+});
 document.querySelector('#save-audio-settings').addEventListener('click', async () => {
   await stopMicrophoneTest();
   const cancelledPendingJoin = voiceRoom.joining;
@@ -2353,6 +3142,13 @@ document.querySelector('#use-voice-invite').addEventListener('click', () => {
   showToast('Código salvo. Agora entre na sala de voz.');
 });
 
+function resizeMessageComposer(input = document.querySelector('#message-input')) {
+  if (!input) return;
+  input.style.height = '24px';
+  const maxHeight = 144;
+  input.style.height = `${Math.min(input.scrollHeight, maxHeight)}px`;
+  input.style.overflowY = input.scrollHeight > maxHeight ? 'auto' : 'hidden';
+}
 async function sendMessage() {
   const input = document.querySelector('#message-input');
   const value = input.value.trim();
@@ -2365,50 +3161,53 @@ async function sendMessage() {
       appendLocalConversationMessage(key, {
         sender: currentProfile.displayName, userId: currentAccount?.id || currentProfile.username,
         isMe: true, text: value, createdAt: now, time: displayTime(now), color: 'self',
+        ...(pendingReply ? { replyTo: { id: pendingReply.id || pendingReply.localId, sender: pendingReply.sender || currentProfile.displayName, text: pendingReply.text || '' } } : {}),
       });
       input.value = '';
+      resizeMessageComposer(input);
+      setPendingReply(null);
       scheduleTestBotReplies([activeDmUser.botId], key);
       return;
     }
     if (!currentAccount) return;
-    input.disabled = true;
-    try {
-      await accountRequest('/dms', { method: 'POST', body: JSON.stringify({ to: activeDmUser.id, text: value }) });
-      input.value = ''; await refreshDirectConversation();
-    } catch (error) { showToast(accountErrorMessage(error)); }
-    finally { input.disabled = false; input.focus(); }
+    queueCloudMessage({ key: activeConversationKey, text: value, target: { type: 'dm', to: activeDmUser.id } });
+    input.value = '';
+    resizeMessageComposer(input);
+    input.focus();
     return;
   }
   if (currentView !== 'community') return;
   const community = communities.find((item) => item.id === currentCommunityId);
   if (currentAccount && cloudBackendEnabled() && community) {
-    input.disabled = true;
     try {
       if (!community.ownerId) await syncCloudCommunities();
       const syncedCommunity = communities.find((item) => item.id === currentCommunityId);
       if (!syncedCommunity?.ownerId) throw new Error('community_sync_pending');
       const channel = document.querySelector('.channel.active')?.dataset.channel || 'geral';
-      const { message } = await accountRequest(`/communities/${encodeURIComponent(syncedCommunity.id)}/messages`, {
-        method: 'POST', body: JSON.stringify({ channelId: `text-${channel}`, text: value }),
-      });
+      const key = activeConversationKey;
+      queueCloudMessage({ key, text: value, target: { type: 'community', communityId: syncedCommunity.id, channelId: `text-${channel}` } });
       input.value = '';
-      activeCloudMessageIds.add(message.id);
-      appendLocalConversationMessage(activeConversationKey, { ...message, isMe: true, time: displayTime(message.createdAt), color: 'self' });
+      resizeMessageComposer(input);
       scheduleTestBotReplies(testBotState.communities[currentCommunityId] ?? [], activeConversationKey);
     } catch (error) { showToast(accountErrorMessage(error)); }
-    finally { input.disabled = false; input.focus(); }
+    input.focus();
     return;
   }
   const record = { sender: currentProfile.displayName, isMe: true, text: value, createdAt: Date.now(), time: displayTime(Date.now()), color: 'self' };
   const key = activeConversationKey;
+  if (pendingReply) record.replyTo = { id: pendingReply.id || pendingReply.localId, sender: pendingReply.sender || currentProfile.displayName, text: pendingReply.text || '' };
   appendLocalConversationMessage(key, record);
   input.value = '';
+  resizeMessageComposer(input);
+  setPendingReply(null);
   scheduleTestBotReplies(testBotState.communities[currentCommunityId] ?? [], key);
 }
 
 document.querySelector('#send-button').addEventListener('click', sendMessage);
-document.querySelector('#message-input').addEventListener('keydown', (event) => {
-  if (event.key === 'Enter') sendMessage();
+const messageInput = document.querySelector('#message-input');
+messageInput.addEventListener('input', () => resizeMessageComposer(messageInput));
+messageInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); sendMessage(); }
 });
 
 let accountMode = 'login';
@@ -2473,6 +3272,7 @@ document.querySelector('#account-form').addEventListener('submit', async (event)
 });
 document.querySelector('#continue-guest').addEventListener('click', () => document.querySelector('#account-dialog').close());
 document.querySelector('#account-logout').addEventListener('click', async () => {
+  closeConversationSocket();
   await sendPresenceHeartbeat(false);
   try { await accountRequest('/auth/logout', { method: 'POST', body: '{}' }); } catch {}
   localStorage.removeItem(ACCOUNT_TOKEN_KEY);
@@ -2492,6 +3292,51 @@ gameActivityTimer = window.setInterval(refreshGameActivity, 12_000);
 gamePresenceRefreshTimer = window.setInterval(() => { if (currentAccount) refreshFriends(); }, 30_000);
 presenceHeartbeatTimer = window.setInterval(() => { if (currentAccount) sendPresenceHeartbeat(); }, 15_000);
 refreshGameActivity();
+function markVisibleConversationRead() {
+  if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+  if (currentView === 'dm') markDmConversationRead().catch(() => {});
+  else if (currentView === 'community') {
+    const community = communities.find((item) => item.id === currentCommunityId);
+    const channel = document.querySelector('.channel.active')?.dataset.channel;
+    if (community && channel) {
+      const key = getKey(community.id, channel);
+      markCommunityChannelRead(key, community.id, `text-${channel}`, localMessages[key] || []);
+    }
+  }
+}
+window.addEventListener('focus', markVisibleConversationRead);
+document.addEventListener('visibilitychange', markVisibleConversationRead);
+
+const invokeWindowAction = window.__TAURI__?.core?.invoke;
+const windowControls = document.querySelector('.window-controls');
+if (!invokeWindowAction) {
+  windowControls.hidden = true;
+} else {
+  const maximizeControl = document.querySelector('#window-maximize');
+  const syncWindowState = async (maximized = null) => {
+    try {
+      const isMaximized = maximized ?? await invokeWindowAction('window_action', { action: 'is-maximized' });
+      maximizeControl.dataset.maximized = String(isMaximized);
+      maximizeControl.setAttribute('aria-label', isMaximized ? 'Restaurar' : 'Maximizar');
+      maximizeControl.title = isMaximized ? 'Restaurar' : 'Maximizar';
+    } catch {}
+  };
+  document.querySelector('#window-minimize').addEventListener('click', () => invokeWindowAction('window_action', { action: 'minimize' }).catch((error) => console.error(error)));
+  const toggleWindowMaximize = async () => {
+    try {
+      const maximized = await invokeWindowAction('window_action', { action: 'toggle-maximize' });
+      syncWindowState(maximized);
+    } catch (error) { console.error(error); }
+  };
+  maximizeControl.addEventListener('click', toggleWindowMaximize);
+  document.querySelector('#window-close').addEventListener('click', () => invokeWindowAction('window_action', { action: 'close' }).catch((error) => console.error(error)));
+  syncWindowState();
+  window.addEventListener('keydown', (event) => {
+    if (event.key !== 'F11' || event.altKey || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    toggleWindowMaximize();
+  });
+}
 
 window.addEventListener('beforeunload', () => {
   stopMicrophoneTest();

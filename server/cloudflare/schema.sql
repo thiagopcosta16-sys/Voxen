@@ -65,9 +65,20 @@ CREATE TABLE IF NOT EXISTS dm_messages (
   from_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   to_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   body TEXT NOT NULL,
+  reply_to_id TEXT,
+  edited_at INTEGER,
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS dm_messages_conversation ON dm_messages(from_id, to_id, created_at);
+
+CREATE TABLE IF NOT EXISTS dm_read_state (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  friend_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  last_read_at INTEGER NOT NULL,
+  last_read_message_id TEXT NOT NULL,
+  PRIMARY KEY (user_id, friend_id),
+  CHECK (user_id <> friend_id)
+);
 
 CREATE TABLE IF NOT EXISTS communities (
   id TEXT PRIMARY KEY,
@@ -114,9 +125,45 @@ CREATE TABLE IF NOT EXISTS community_messages (
   channel_id TEXT NOT NULL,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   body TEXT NOT NULL,
+  reply_to_id TEXT,
+  edited_at INTEGER,
   created_at INTEGER NOT NULL,
   FOREIGN KEY (community_id, channel_id) REFERENCES community_channels(community_id, id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS community_messages_channel ON community_messages(community_id, channel_id, created_at);
 
+CREATE TABLE IF NOT EXISTS message_reactions (
+  message_id TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  emoji TEXT NOT NULL CHECK (emoji IN ('👍','❤️','😂','😮','😢','🎉')),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (message_id, user_id, emoji)
+);
+CREATE INDEX IF NOT EXISTS message_reactions_message ON message_reactions(message_id);
+
+CREATE TABLE IF NOT EXISTS user_reports (
+  id TEXT PRIMARY KEY,
+  reporter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  target_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  message_id TEXT,
+  community_id TEXT,
+  channel_id TEXT,
+  reason TEXT NOT NULL CHECK (reason IN ('abuse','spam','bullying','threats','harassment','other')),
+  details TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','reviewed','dismissed','actioned')),
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS user_reports_status_time ON user_reports(status, created_at);
+CREATE INDEX IF NOT EXISTS user_reports_reporter_time ON user_reports(reporter_id, created_at);
+
+CREATE TABLE IF NOT EXISTS community_channel_reads (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  community_id TEXT NOT NULL REFERENCES communities(id) ON DELETE CASCADE,
+  channel_id TEXT NOT NULL,
+  last_read_at INTEGER NOT NULL,
+  last_read_message_id TEXT NOT NULL,
+  PRIMARY KEY (user_id, community_id, channel_id)
+);
+
 INSERT OR IGNORE INTO app_meta(key, value) VALUES ('creator_user_id', '');
+INSERT OR IGNORE INTO app_meta(key, value) VALUES ('conversation_read_tracking_started_at', CAST(unixepoch() * 1000 AS TEXT));

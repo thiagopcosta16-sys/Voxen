@@ -20,6 +20,14 @@ class_name = "VoiceRoom"
 name = "AUTH_LIMITERS"
 class_name = "AuthRateLimiter"
 
+[[durable_objects.bindings]]
+name = "CONVERSATIONS"
+class_name = "ConversationHub"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["VoiceRoom", "AuthRateLimiter"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["ConversationHub"]
