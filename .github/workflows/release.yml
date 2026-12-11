@@ -48,13 +48,13 @@ jobs:
             throw "O servidor VOXEN não respondeu à verificação de saúde: $($_.Exception.Message)"
           }
           if ($health.status -ne 'ok' -or $health.database -ne 'ok') {
-            throw "O servidor VOXEN ou o banco D1 ainda não está pronto para publicação."
+            throw "O servidor VOXEN ou o banco de dados ainda não está pronto para publicação."
           }
           $serverConfig = @"
           window.VOXEN_SERVER_CONFIG = Object.freeze({
             apiBase: '$httpsOrigin/api',
             signalingBase: '$wssOrigin/signal',
-            roomScopedSignaling: true,
+            roomScopedSignaling: false,
           });
           "@
           Set-Content -LiteralPath src/server-config.js -Value $serverConfig -Encoding utf8

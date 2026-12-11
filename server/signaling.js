@@ -5,12 +5,12 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 
-const HOST = process.env.VOXEN_SIGNAL_HOST ?? '127.0.0.1';
+const HOST = process.env.VOXEN_SIGNAL_HOST ?? (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
 const parseInteger = (name, fallback, min, max) => {
   const value = Number.parseInt(process.env[name] ?? String(fallback), 10);
   return Number.isInteger(value) && value >= min && value <= max ? value : fallback;
 };
-const PORT = parseInteger('VOXEN_SIGNAL_PORT', 17315, 1, 65535);
+const PORT = parseInteger('VOXEN_SIGNAL_PORT', Number.parseInt(process.env.PORT ?? '17315', 10) || 17315, 1, 65535);
 const MAX_ROOM_SIZE = parseInteger('VOXEN_MAX_ROOM_SIZE', 4, 2, 16);
 const DEFAULT_ORIGINS = ['http://127.0.0.1:1430', 'http://tauri.localhost', 'https://tauri.localhost', 'tauri://localhost'];
 const allowedOrigins = new Set((process.env.VOXEN_ALLOWED_ORIGINS ?? DEFAULT_ORIGINS.join(','))
@@ -20,10 +20,36 @@ const rooms = new Map();
 const accountStorePath = process.env.VOXEN_ACCOUNT_STORE
   ?? join(dirname(fileURLToPath(import.meta.url)), 'data', 'accounts.json');
 let accountStore = { ownerId: null, users: [], sessions: {}, friendRequests: [], messages: [], dmReads: [], messageReactions: [], reports: [], readTrackingStartedAt: Date.now() };
+const hostedPool = process.env.DATABASE_URL
+  ? new (await import('pg')).Pool({ connectionString: process.env.DATABASE_URL, max: 4, idleTimeoutMillis: 10_000 })
+  : null;
 const gameActivities = new Map();
 const livePresence = new Map();
 let persistenceQueue = Promise.resolve();
 const accountStoreReady = (async () => {
+  if (hostedPool) {
+    await hostedPool.query(`CREATE TABLE IF NOT EXISTS voxen_state (
+      id SMALLINT PRIMARY KEY CHECK (id = 1),
+      state JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    const result = await hostedPool.query('SELECT state FROM voxen_state WHERE id=1');
+    const saved = result.rows[0]?.state;
+    if (saved && typeof saved === 'object') {
+      accountStore = {
+        ownerId: typeof saved.ownerId === 'string' ? saved.ownerId : null,
+        users: Array.isArray(saved.users) ? saved.users : [],
+        sessions: saved.sessions && typeof saved.sessions === 'object' ? saved.sessions : {},
+        friendRequests: Array.isArray(saved.friendRequests) ? saved.friendRequests : [],
+        messages: Array.isArray(saved.messages) ? saved.messages : [],
+        dmReads: Array.isArray(saved.dmReads) ? saved.dmReads : [],
+        messageReactions: Array.isArray(saved.messageReactions) ? saved.messageReactions : [],
+        reports: Array.isArray(saved.reports) ? saved.reports : [],
+        readTrackingStartedAt: Number.isSafeInteger(saved.readTrackingStartedAt) ? saved.readTrackingStartedAt : Date.now(),
+      };
+    }
+    return;
+  }
   try {
     const saved = JSON.parse(await readFile(accountStorePath, 'utf8'));
     accountStore = {
@@ -43,8 +69,14 @@ const accountStoreReady = (async () => {
   }
 })();
 function saveAccountStore() {
-  const snapshot = JSON.stringify(accountStore);
+  // Hosted sessions stay in memory only so bearer tokens are never persisted in the database.
+  const snapshot = JSON.stringify(hostedPool ? { ...accountStore, sessions: {} } : accountStore);
   persistenceQueue = persistenceQueue.then(async () => {
+    if (hostedPool) {
+      await hostedPool.query(`INSERT INTO voxen_state(id,state,updated_at) VALUES(1,$1::jsonb,NOW())
+        ON CONFLICT(id) DO UPDATE SET state=EXCLUDED.state,updated_at=NOW()`, [snapshot]);
+      return;
+    }
     await mkdir(dirname(accountStorePath), { recursive: true });
     const temporaryPath = `${accountStorePath}.${process.pid}.tmp`;
     await writeFile(temporaryPath, snapshot, { mode: 0o600 });
@@ -233,8 +265,12 @@ async function handleAccountApi(request, response, url) {
     if (avatar && (!/^data:image\/(?:webp|png|jpeg|gif);base64,[a-z0-9+/]+=*$/i.test(avatar) || avatar.length > 512 * 1024)) throw apiError(400, 'invalid_avatar');
     if (accountStore.users.some((user) => user.email === email)) throw apiError(409, 'email_taken');
     if (accountStore.users.some((user) => user.username === username)) throw apiError(409, 'username_taken');
+    const configuredCreatorEmail = String(process.env.VOXEN_CREATOR_EMAIL ?? '').trim().toLowerCase();
+    if (hostedPool && !accountStore.ownerId && !configuredCreatorEmail) throw apiError(503, 'creator_setup_required');
+    if (hostedPool && !accountStore.ownerId && email !== configuredCreatorEmail) throw apiError(403, 'creator_registration_required');
     const credentials = hashPassword(password);
-    const isCreator = !accountStore.ownerId && accountStore.users.length === 0;
+    const isCreator = !accountStore.ownerId && accountStore.users.length === 0
+      && (!hostedPool || email === configuredCreatorEmail);
     const user = {
       id: randomUUID(), email, displayName, username, tag: isCreator ? '0' : createUniqueTag(), bio: '', avatar, friends: [],
       passwordSalt: credentials.salt, passwordHash: credentials.passwordHash,
@@ -522,7 +558,13 @@ async function handleAccountApi(request, response, url) {
 }
 const httpServer = createServer((request, response) => {
   const url = new URL(request.url ?? '/', 'http://127.0.0.1');
-  if (request.method === 'GET' && url.pathname === '/healthz') return sendJson(response, 200, { status: 'ok', service: 'voxen-local' });
+  if (request.method === 'GET' && url.pathname === '/healthz') {
+    accountStoreReady.then(async () => {
+      if (hostedPool) await hostedPool.query('SELECT 1');
+      sendJson(response, 200, { status: 'ok', service: 'voxen-server', database: 'ok' });
+    }).catch(() => sendJson(response, 503, { status: 'error', service: 'voxen-server', database: 'unavailable' }));
+    return;
+  }
   if (url.pathname.startsWith('/api/')) {
     handleAccountApi(request, response, url).catch((error) => {
       if (!response.headersSent) sendJson(response, error.status ?? 500, { error: error.status ? error.message : 'server_error' });

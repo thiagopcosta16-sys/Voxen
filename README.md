@@ -32,7 +32,7 @@ O VOXEN tem atualização automática assinada no Windows. O código permanece p
 
 O link para baixar a versão mais recente é <https://github.com/thiagopcosta16-sys/Voxen-Downloads/releases/latest>. A versão 0.1.0 já está publicada; veja [DISTRIBUICAO.md](DISTRIBUICAO.md) para habilitar a publicação automática das próximas versões.
 
-O instalador já distribuído continua apontando para o serviço local. Para que amigos usem o backend compartilhado, é preciso publicar o Worker, definir `VOXEN_SERVER_BASE_URL` nas variáveis de Actions e compilar/publicar uma nova versão. Veja [server/cloudflare/README.md](server/cloudflare/README.md).
+O instalador já distribuído continua apontando para o serviço local. Para um beta compartilhado sem Cloudflare, veja [server/RENDER-NEON.md](server/RENDER-NEON.md): Render hospeda a API e Neon guarda os dados. Depois de publicar o servidor, defina `VOXEN_SERVER_BASE_URL` nas variáveis de Actions e gere um novo instalador. O worker opcional da Cloudflare continua documentado em [server/cloudflare/README.md](server/cloudflare/README.md).
 
 ## Estrutura
 

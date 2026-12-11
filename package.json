@@ -12,6 +12,7 @@
     "@tauri-apps/cli": "^2.0.0"
   },
   "dependencies": {
+    "pg": "^8.23.1",
     "ws": "^8.23.2"
   }
 }

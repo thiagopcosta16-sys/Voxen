@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: voxen-server
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm run voice:server
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: VOXEN_CREATOR_EMAIL
+        sync: false
+      - key: VOXEN_ALLOWED_ORIGINS
+        value: http://127.0.0.1:1430,http://localhost:1430,http://tauri.localhost,https://tauri.localhost,tauri://localhost
