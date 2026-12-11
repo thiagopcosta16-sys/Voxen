@@ -1,6 +1,6 @@
 [package]
 name = "voxen"
-version = "0.1.2"
+version = "0.1.3"
 description = "VOXEN desktop app"
 authors = ["VOXEN"]
 edition = "2021"
