@@ -1,6 +1,10 @@
 import { VoiceRoom } from './voice-room.js';
 import { TEST_BOTS, TestBotVoiceManager } from './test-bots.js';
 
+let currentAccount = null;
+function accountStorageKey(baseKey, user = currentAccount) {
+  return user?.id ? `${baseKey}.account.${user.id}` : baseKey;
+}
 const INVITE_STORAGE_KEY = 'voxen.voiceInviteCode';
 function createInviteCode() {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -15,9 +19,10 @@ function getInviteCode() {
 }
 let inviteCode = getInviteCode();
 const AUDIO_STORAGE_KEY = 'voxen.audioPreferences';
-function getAudioPreferences() {
+let audioPreferencesStorageKey = AUDIO_STORAGE_KEY;
+function getAudioPreferences(storageKey = audioPreferencesStorageKey) {
   try {
-    const saved = JSON.parse(localStorage.getItem(AUDIO_STORAGE_KEY) ?? '{}');
+    const saved = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
     return {
       inputDeviceId: typeof saved.inputDeviceId === 'string' && saved.inputDeviceId !== 'default' ? saved.inputDeviceId : '',
       outputDeviceId: typeof saved.outputDeviceId === 'string' && saved.outputDeviceId !== 'default' ? saved.outputDeviceId : '',
@@ -28,9 +33,10 @@ function getAudioPreferences() {
 }
 let audioPreferences = getAudioPreferences();
 const SCREEN_SHARE_STORAGE_KEY = 'voxen.screenSharePreferences';
-function getScreenSharePreferences() {
+let screenSharePreferencesStorageKey = SCREEN_SHARE_STORAGE_KEY;
+function getScreenSharePreferences(storageKey = screenSharePreferencesStorageKey) {
   try {
-    const saved = JSON.parse(localStorage.getItem(SCREEN_SHARE_STORAGE_KEY) ?? '{}');
+    const saved = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
     const [width, height] = String(saved.resolution ?? '1920x1080').split('x').map(Number);
     return {
       mode: saved.mode === 'custom' ? 'custom' : 'auto',
@@ -445,13 +451,17 @@ async function toggleMicrophone() {
   renderMicrophoneButton();
 }
 
-const communitiesStorageKey = 'voxen.communities';
-const messagesStorageKey = 'voxen.localMessages';
+const communitiesStorageBaseKey = 'voxen.communities';
+const messagesStorageBaseKey = 'voxen.localMessages';
 const LOCAL_THEME_KEY = 'voxen.localTheme';
-const TEST_BOT_STATE_KEY = 'voxen.testBots';
+const TEST_BOT_STATE_BASE_KEY = 'voxen.testBots';
+let communitiesStorageKey = communitiesStorageBaseKey;
+let messagesStorageKey = messagesStorageBaseKey;
+let localThemeStorageKey = LOCAL_THEME_KEY;
+let testBotStateStorageKey = TEST_BOT_STATE_BASE_KEY;
 function loadTestBotState() {
   try {
-    const saved = JSON.parse(localStorage.getItem(TEST_BOT_STATE_KEY) ?? '{}');
+    const saved = JSON.parse(localStorage.getItem(testBotStateStorageKey) ?? '{}');
     const knownBots = new Set(TEST_BOTS.map((bot) => bot.id));
     const cleanList = (list) => Array.isArray(list) ? [...new Set(list.filter((id) => knownBots.has(id)))] : [];
     const communities = saved.communities && typeof saved.communities === 'object' ? saved.communities : {};
@@ -462,7 +472,7 @@ function loadTestBotState() {
   } catch { return { dms: [], communities: {} }; }
 }
 let testBotState = loadTestBotState();
-function saveTestBotState() { localStorage.setItem(TEST_BOT_STATE_KEY, JSON.stringify(testBotState)); }
+function saveTestBotState() { localStorage.setItem(testBotStateStorageKey, JSON.stringify(testBotState)); }
 function testBotById(id) { return TEST_BOTS.find((bot) => bot.id === id) ?? null; }
 function getTestBotFriend(bot) {
   return { id: `testbot:${bot.id}`, displayName: bot.name, username: bot.id.replace('-', '_'), tag: 'BOT', avatar: '', isTestBot: true, botId: bot.id };
@@ -471,7 +481,6 @@ let profileStorageKey = 'voxen.profile';
 const profileMediaDbName = 'voxen.profile-media';
 const ACCOUNT_TOKEN_KEY = 'voxen.accountToken';
 const ACCOUNT_API = window.VOXEN_SERVER_CONFIG?.apiBase || 'http://127.0.0.1:17315/api';
-let currentAccount = null;
 let accountEmailVisible = false;
 let friendsState = { friends: [], incoming: [], outgoing: [] };
 let activeDmUser = null;
@@ -523,12 +532,12 @@ function normalizeLocalTheme(value = {}) {
     name: ['neptune', 'galact', 'cute', 'custom'].includes(value.name) ? value.name : 'galact',
     base: normalizeThemeColor(value.base, '#22202a'),
     accent: normalizeThemeColor(value.accent, '#ad91ff'),
-    backgroundId: typeof value.backgroundId === 'string' && value.backgroundId === 'local-theme-background' ? value.backgroundId : '',
+    backgroundId: typeof value.backgroundId === 'string' && /^local-theme-background(?::[\da-f-]{36})?$/i.test(value.backgroundId) ? value.backgroundId : '',
     backgroundType: value.backgroundType === 'video' ? 'video' : 'image',
   };
 }
-function loadLocalTheme() {
-  try { return normalizeLocalTheme(JSON.parse(localStorage.getItem(LOCAL_THEME_KEY) || '{}')); }
+function loadLocalTheme(storageKey = localThemeStorageKey) {
+  try { return normalizeLocalTheme(JSON.parse(localStorage.getItem(storageKey) || '{}')); }
   catch { return normalizeLocalTheme(); }
 }
 let localTheme = loadLocalTheme();
@@ -708,7 +717,7 @@ function applyAccountUser(user) {
 }
 async function startAccountSession(data) {
   localStorage.setItem(ACCOUNT_TOKEN_KEY, data.token);
-  currentAccount = data.user;
+  await activateAccountLocalStorage(data.user);
   profileStorageKey = `voxen.profile.${data.user.id}`;
   currentProfile = loadProfile(profileStorageKey);
   applyAccountUser(data.user);
@@ -727,6 +736,7 @@ async function restoreAccountSession() {
   if (!localStorage.getItem(ACCOUNT_TOKEN_KEY)) return;
   try {
     const { user } = await accountRequest('/me');
+    await activateAccountLocalStorage(user);
     profileStorageKey = `voxen.profile.${user.id}`;
     currentProfile = loadProfile(profileStorageKey);
     applyAccountUser(user);
@@ -802,11 +812,14 @@ async function deleteBannerBlob(id) {
     transaction.onerror = () => reject(transaction.error || new Error('Não foi possível remover o banner antigo.'));
   });
 }
+function themeBackgroundStorageId(user = currentAccount) {
+  return user?.id ? `local-theme-background:${user.id}` : 'local-theme-background';
+}
 async function saveThemeBackgroundBlob(blob) {
   const db = await openProfileMediaDb();
   await new Promise((resolve, reject) => {
     const transaction = db.transaction('theme-backgrounds', 'readwrite');
-    transaction.objectStore('theme-backgrounds').put({ id: 'local-theme-background', blob });
+    transaction.objectStore('theme-backgrounds').put({ id: themeBackgroundStorageId(), blob });
     transaction.oncomplete = resolve;
     transaction.onerror = () => reject(transaction.error || new Error('Não foi possível salvar o fundo personalizado.'));
     transaction.onabort = () => reject(transaction.error || new Error('O salvamento do fundo foi cancelado.'));
@@ -815,7 +828,7 @@ async function saveThemeBackgroundBlob(blob) {
 async function loadThemeBackgroundBlob() {
   const db = await openProfileMediaDb();
   return new Promise((resolve, reject) => {
-    const request = db.transaction('theme-backgrounds', 'readonly').objectStore('theme-backgrounds').get('local-theme-background');
+    const request = db.transaction('theme-backgrounds', 'readonly').objectStore('theme-backgrounds').get(themeBackgroundStorageId());
     request.onsuccess = () => resolve(request.result?.blob || null);
     request.onerror = () => reject(request.error || new Error('Não foi possível carregar o fundo personalizado.'));
   });
@@ -824,13 +837,13 @@ async function deleteThemeBackgroundBlob() {
   const db = await openProfileMediaDb();
   await new Promise((resolve, reject) => {
     const transaction = db.transaction('theme-backgrounds', 'readwrite');
-    transaction.objectStore('theme-backgrounds').delete('local-theme-background');
+    transaction.objectStore('theme-backgrounds').delete(themeBackgroundStorageId());
     transaction.oncomplete = resolve;
     transaction.onerror = () => reject(transaction.error || new Error('Não foi possível remover o fundo personalizado.'));
   });
 }
 function saveLocalTheme() {
-  localStorage.setItem(LOCAL_THEME_KEY, JSON.stringify(localTheme));
+  localStorage.setItem(localThemeStorageKey, JSON.stringify(localTheme));
 }
 function applyLocalTheme(theme = localTheme, persist = true) {
   localTheme = normalizeLocalTheme(theme);
@@ -998,6 +1011,91 @@ function loadLocalMessages() {
     localStorage.setItem(messagesStorageKey, JSON.stringify(saved));
     return saved;
   } catch { return {}; }
+}
+async function copyLegacyThemeBackground(targetId) {
+  if (!targetId || targetId === 'local-theme-background') return;
+  const db = await openProfileMediaDb();
+  await new Promise((resolve, reject) => {
+    const transaction = db.transaction('theme-backgrounds', 'readwrite');
+    const store = transaction.objectStore('theme-backgrounds');
+    const request = store.get('local-theme-background');
+    request.onsuccess = () => {
+      if (request.result?.blob) store.put({ id: targetId, blob: request.result.blob });
+    };
+    request.onerror = () => reject(request.error || new Error('Não foi possível migrar o fundo personalizado.'));
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error('Não foi possível migrar o fundo personalizado.'));
+  });
+}
+async function activateAccountLocalStorage(user) {
+  currentAccount = user;
+  profileStorageKey = `voxen.profile.${user.id}`;
+  communitiesStorageKey = accountStorageKey(communitiesStorageBaseKey, user);
+  messagesStorageKey = accountStorageKey(messagesStorageBaseKey, user);
+  localThemeStorageKey = accountStorageKey(LOCAL_THEME_KEY, user);
+  testBotStateStorageKey = accountStorageKey(TEST_BOT_STATE_BASE_KEY, user);
+  audioPreferencesStorageKey = accountStorageKey(AUDIO_STORAGE_KEY, user);
+  screenSharePreferencesStorageKey = accountStorageKey(SCREEN_SHARE_STORAGE_KEY, user);
+
+  const migrationKey = `voxen.accountLocalDataMigrated.${user.id}.v1`;
+  if (!localStorage.getItem(migrationKey)) {
+    const isCreator = String(user.tag) === '0';
+    let migratedCommunities = [];
+    if (localStorage.getItem(communitiesStorageKey) === null) {
+      try {
+        const legacy = JSON.parse(localStorage.getItem(communitiesStorageBaseKey) || '[]');
+        if (Array.isArray(legacy)) {
+          migratedCommunities = legacy.filter((community) => community && (isCreator || community.ownerId === user.id));
+          if (migratedCommunities.length) localStorage.setItem(communitiesStorageKey, JSON.stringify(migratedCommunities));
+        }
+      } catch {}
+    } else {
+      try { migratedCommunities = JSON.parse(localStorage.getItem(communitiesStorageKey) || '[]'); } catch {}
+    }
+    if (localStorage.getItem(messagesStorageKey) === null) {
+      try {
+        const legacy = JSON.parse(localStorage.getItem(messagesStorageBaseKey) || '{}');
+        if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
+          const allowedCommunityIds = new Set(migratedCommunities.map((community) => community.id));
+          const migratedMessages = Object.fromEntries(Object.entries(legacy).filter(([key]) => {
+            if (isCreator) return true;
+            const match = key.match(/^community:([^:]+):/);
+            return Boolean(match && allowedCommunityIds.has(match[1]));
+          }));
+          if (Object.keys(migratedMessages).length) localStorage.setItem(messagesStorageKey, JSON.stringify(migratedMessages));
+        }
+      } catch {}
+    }
+    if (localStorage.getItem(testBotStateStorageKey) === null && isCreator) {
+      const legacyBots = localStorage.getItem(TEST_BOT_STATE_BASE_KEY);
+      if (legacyBots) localStorage.setItem(testBotStateStorageKey, legacyBots);
+    }
+    if (localStorage.getItem(profileStorageKey) === null && isCreator) {
+      const legacyProfile = localStorage.getItem('voxen.profile');
+      if (legacyProfile) localStorage.setItem(profileStorageKey, legacyProfile);
+    }
+    if (localStorage.getItem(localThemeStorageKey) === null) {
+      const legacyTheme = isCreator ? localStorage.getItem(LOCAL_THEME_KEY) : null;
+      if (legacyTheme) {
+        try {
+          const theme = normalizeLocalTheme(JSON.parse(legacyTheme));
+          if (theme.backgroundId === 'local-theme-background') theme.backgroundId = themeBackgroundStorageId(user);
+          localStorage.setItem(localThemeStorageKey, JSON.stringify(theme));
+          if (theme.backgroundId) await copyLegacyThemeBackground(theme.backgroundId).catch(() => {});
+        } catch { localStorage.setItem(localThemeStorageKey, JSON.stringify(normalizeLocalTheme())); }
+      }
+    }
+    localStorage.setItem(migrationKey, '1');
+  }
+
+  communities = loadCommunities();
+  localMessages = loadLocalMessages();
+  testBotState = loadTestBotState();
+  localTheme = loadLocalTheme(localThemeStorageKey);
+  audioPreferences = getAudioPreferences(audioPreferencesStorageKey);
+  screenSharePreferences = getScreenSharePreferences(screenSharePreferencesStorageKey);
+  applyLocalTheme(localTheme, false);
+  await refreshAudioDevices().catch(() => {});
 }
 function cloudBackendEnabled() { return window.VOXEN_SERVER_CONFIG?.roomScopedSignaling === true; }
 function isCommunityOwner(community) { return !community?.ownerId || community.ownerId === currentAccount?.id; }
@@ -2297,7 +2395,7 @@ document.querySelector('#save-screen-share-settings').addEventListener('click', 
   };
   const captureUpdated = await voiceRoom.updateScreenSharePreferences(nextPreferences);
   screenSharePreferences = nextPreferences;
-  localStorage.setItem(SCREEN_SHARE_STORAGE_KEY, JSON.stringify({
+  localStorage.setItem(screenSharePreferencesStorageKey, JSON.stringify({
     mode: screenSharePreferences.mode,
     resolution: `${screenSharePreferences.width}x${screenSharePreferences.height}`,
     fps: screenSharePreferences.fps,
@@ -2720,13 +2818,13 @@ document.querySelector('#apply-custom-theme').addEventListener('click', async ()
       name: 'custom',
       base: normalizeThemeColor(themeBaseColorInput.value, '#22202a'),
       accent: normalizeThemeColor(themeAccentColorInput.value, '#ad91ff'),
-      backgroundId: themeBackgroundRemoved ? '' : themeBackgroundDraftBlob || localTheme.backgroundId ? 'local-theme-background' : '',
+      backgroundId: themeBackgroundRemoved ? '' : themeBackgroundDraftBlob || localTheme.backgroundId ? themeBackgroundStorageId() : '',
       backgroundType: themeBackgroundDraftBlob ? themeBackgroundDraftType : localTheme.backgroundType,
     });
     if (themeBackgroundDraftUrl) URL.revokeObjectURL(themeBackgroundDraftUrl);
     themeBackgroundDraftUrl = ''; themeBackgroundDraftBlob = null; themeBackgroundRemoved = false;
     await renderThemeSettings();
-    showToast('Tema personalizado aplicado só neste dispositivo.');
+    showToast(currentAccount ? 'Tema personalizado aplicado à sua conta neste dispositivo.' : 'Tema personalizado aplicado neste dispositivo.');
   } catch (error) { showToast(error.message || 'Não foi possível aplicar o tema.'); }
 });
 document.querySelectorAll('[data-presence-option]').forEach((button) => button.addEventListener('click', () => {
@@ -3080,7 +3178,7 @@ document.querySelector('#save-audio-settings').addEventListener('click', async (
     } catch (error) {
       if (inputApplied) {
         audioPreferences = { ...audioPreferences, inputDeviceId: nextPreferences.inputDeviceId };
-        localStorage.setItem(AUDIO_STORAGE_KEY, JSON.stringify(audioPreferences));
+        localStorage.setItem(audioPreferencesStorageKey, JSON.stringify(audioPreferences));
       }
       const message = inputApplied
         ? 'Microfone atualizado; não foi possível trocar a saída de áudio.'
@@ -3094,7 +3192,7 @@ document.querySelector('#save-audio-settings').addEventListener('click', async (
     }
   }
   audioPreferences = nextPreferences;
-  localStorage.setItem(AUDIO_STORAGE_KEY, JSON.stringify(audioPreferences));
+  localStorage.setItem(audioPreferencesStorageKey, JSON.stringify(audioPreferences));
   audioSettingsDialog.close();
   showToast(cancelledPendingJoin
     ? 'Preferências salvas. Entre novamente para aplicar o microfone escolhido.'
@@ -3276,10 +3374,19 @@ document.querySelector('#account-logout').addEventListener('click', async () => 
   await sendPresenceHeartbeat(false);
   try { await accountRequest('/auth/logout', { method: 'POST', body: '{}' }); } catch {}
   localStorage.removeItem(ACCOUNT_TOKEN_KEY);
-  communities = communities.filter((community) => !community.ownerId);
-  localStorage.setItem(communitiesStorageKey, JSON.stringify(communities));
+  currentAccount = null;
+  communitiesStorageKey = communitiesStorageBaseKey;
+  messagesStorageKey = messagesStorageBaseKey;
+  localThemeStorageKey = LOCAL_THEME_KEY;
+  testBotStateStorageKey = TEST_BOT_STATE_BASE_KEY;
+  audioPreferencesStorageKey = AUDIO_STORAGE_KEY;
+  screenSharePreferencesStorageKey = SCREEN_SHARE_STORAGE_KEY;
+  communities = loadCommunities(); localMessages = loadLocalMessages(); testBotState = loadTestBotState();
+  localTheme = loadLocalTheme(); applyLocalTheme(localTheme, false);
+  audioPreferences = getAudioPreferences(); screenSharePreferences = getScreenSharePreferences();
+  refreshAudioDevices().catch(() => {});
+  profileStorageKey = 'voxen.profile'; currentProfile = loadProfile();
   if (currentView === 'community' && !communities.some((community) => community.id === currentCommunityId)) showHome();
-  currentAccount = null; profileStorageKey = 'voxen.profile'; currentProfile = loadProfile();
   cloudOwnedCommunityIds.clear(); clearTimeout(communitySyncTimer); clearInterval(communityMessageRefreshTimer);
   updateTestBotAccess();
   friendsState = { friends: [], incoming: [], outgoing: [] }; activeDmUser = null; clearInterval(dmRefreshTimer); clearInterval(friendsRefreshTimer);
